@@ -4,7 +4,7 @@
 
 [模块文件](modules/BilibiliUnion.sgmodule) · [配套脚本](scripts/) · [源码补丁](sources/sparkle-keyword.patch)
 
-本模块面向 Surge iOS 上的哔哩哔哩 App。在 [Sparkle 的哔哩哔哩增强模块](https://github.com/kokoryh/Sparkle/blob/master/release/surge/module/bilibili.sgmodule)原有规则、广告清理、界面调整、播放优化、空降助手和皮肤处理基础上，合入 [ElyDemiurge 的 Loon 插件](https://github.com/ElyDemiurge/Loon-Plugins/tree/main/bilibili)的本地关键词匹配逻辑。相同响应只运行一条合并后的脚本，避免两套响应脚本互相覆盖。
+本模块面向 Surge iOS 上的哔哩哔哩 App。在 [Sparkle 的哔哩哔哩增强模块](https://github.com/kokoryh/Sparkle/blob/master/release/surge/module/bilibili.sgmodule)原有规则、广告清理、界面调整、播放优化和皮肤处理基础上，合入 [ElyDemiurge 的 Loon 插件](https://github.com/ElyDemiurge/Loon-Plugins/tree/main/bilibili)的本地关键词匹配逻辑。相同响应只运行一条合并后的脚本，避免两套响应脚本互相覆盖。
 
 模块的全部参数如下，参数名均为中文：
 
@@ -14,8 +14,6 @@
 | 创作中心 | `0` | `0` 隐藏创作中心，`1` 显示 |
 | 过滤置顶评论广告 | `1` | `1` 过滤，`0` 关闭 |
 | 优化评论区加载 | `bilibili.protobuf.request` | 启用评论区请求优化；填 `#` 关闭 |
-| 空降助手 | `bilibili.airborne` | 启用空降助手；填 `#` 关闭 |
-| 空降助手策略 | `DIRECT` | 空降助手服务使用的 Surge 策略，可填已有策略名称 |
 | 屏蔽点对点 | `DEST-PORT` | 按端口拦截点对点连接；填 `#` 关闭 |
 | 日志等级 | `4` | `1` 调试、`2` 信息、`3` 警告、`4` 错误、`5` 关闭 |
 | 视频标题词 | 空 | 标题包含任一词时过滤推荐、热门、相关推荐及普通视频搜索结果 |
@@ -23,9 +21,9 @@
 | 动态内容词 | 空 | 按正文及标题过滤关注页动态，包括封装在超过 2048 字节文本字段中的标题 |
 | 搜索内容词 | 空 | 过滤搜索结果与联想词 |
 
-多个词用英文逗号、竖线或分号分隔。原 Sparkle 参数也保留，名称统一使用中文；`DIRECT`、`DEST-PORT` 等值是 Surge 的策略或规则关键字，按 Surge 语法填写。脚本内部的 JSON 字段名保持原格式。
+多个词用英文逗号、竖线或分号分隔。其余 Sparkle 参数保留，名称统一使用中文；`DEST-PORT` 等值是 Surge 的规则关键字，按 Surge 语法填写。脚本内部的 JSON 字段名保持原格式。
 
-Loon 的视频 Tag 深度过滤需要额外查询 Tag，可能在响应阶段增加等待；本模块未加入该项。关键词处理仅在本地同步执行。脚本的请求和响应体上限为 1 MiB；超限响应由 Surge 原样透传，超限请求可能被拒绝。原 Sparkle 的评论优化和空降助手仍可能等待上游请求。静态与模拟测试不能保证 iOS 端的加载速度或 VPN 稳定性，实际效果应以真机请求详情和日志为准。
+Loon 的视频 Tag 深度过滤需要额外查询 Tag，可能在响应阶段增加等待；本模块未加入该项。关键词处理仅在本地同步执行。失效的章节跳转请求、服务路由和注入逻辑已移除；视频进度响应仍保留原有的提示及弹幕清理。脚本的请求和响应体上限为 1 MiB；超限响应由 Surge 原样透传，超限请求可能被拒绝。原 Sparkle 的评论优化仍可能等待上游请求。静态与模拟测试不能保证 iOS 端的加载速度或 VPN 稳定性，实际效果应以真机请求详情和日志为准。
 
 ### 安装
 

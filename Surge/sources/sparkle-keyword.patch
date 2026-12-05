@@ -123,13 +123,47 @@ index 0000000..2366399
 +    return config.blockedUps.includes(normalized);
 +}
 diff --git a/src/script/bilibili/protobuf/handler.ts b/src/script/bilibili/protobuf/handler.ts
-index 8137b3b..84e87dd 100644
+index 8137b3b..5217145 100644
 --- a/src/script/bilibili/protobuf/handler.ts
 +++ b/src/script/bilibili/protobuf/handler.ts
-@@ -36,10 +36,15 @@ import { fetchSkipSegments } from '@service/sponsor-block.service';
- import { getDevice, toBvid, ungzip } from '@/utils';
- import { Middleware, State } from './middleware';
- import { createMergedPoints, parseSegments } from './utils';
+@@ -3,7 +3,6 @@ import { PlayViewUniteReply } from '@proto/bilibili/app/playerunite/v1/player';
+ import { PlayViewReply } from '@proto/bilibili/app/playurl/v1/playurl';
+ import { PopularReply } from '@proto/bilibili/app/show/popular/v1/popular';
+ import {
+-    Chronos,
+     ViewReply as IpadViewReply,
+     ViewProgressReply as IpadViewProgressReply,
+     RelatesFeedReply as IpadRelatesFeedReply,
+@@ -13,33 +12,29 @@ import {
+     RelateCardType,
+     RelatesFeedReply,
+     ViewReply,
+-    ViewProgressReq,
+     ViewProgressReply,
+     AIRelateAsyncReply,
+     Module,
+     RelateCard,
+ } from '@proto/bilibili/app/viewunite/v1/view';
+-import {
+-    DanmakuElem,
+-    DmColorfulType,
+-    DmSegMobileReply,
+-    DmSegMobileReq,
+-    DmViewReply,
+-} from '@proto/bilibili/community/service/dm/v1/dm';
++import { DmViewReply } from '@proto/bilibili/community/service/dm/v1/dm';
+ import { MainListReply, Type } from '@proto/bilibili/main/community/reply/v1/reply';
+ import { PlayViewReply as IpadPlayViewReply } from '@proto/bilibili/pgc/gateway/player/v2/playurl';
+ import { SearchAllResponse } from '@proto/bilibili/polymer/app/search/v1/search';
+ import { Context } from '@core/context';
+ import { Logger } from '@core/logger';
+ import { exit } from '@core/process';
+-import { fetchSkipSegments } from '@service/sponsor-block.service';
+-import { getDevice, toBvid, ungzip } from '@/utils';
+-import { Middleware, State } from './middleware';
+-import { createMergedPoints, parseSegments } from './utils';
++import { getDevice } from '@/utils';
++import { Middleware } from './middleware';
 +import { parseKeywordConfig } from '../keyword';
 +import {
 +    filterDynamic, filterIpadRelatesFeed, filterIpadView, filterPopular,
@@ -143,7 +177,7 @@ index 8137b3b..84e87dd 100644
      message.topicList = undefined;
      if (message.dynamicList) {
          const excludeTypes = [DynamicType.AD, DynamicType.LIVE_RCMD];
-@@ -99,7 +104,7 @@ export const handlePlayViewReply: Middleware = (ctx, next) => {
+@@ -99,7 +94,7 @@ export const handlePlayViewReply: Middleware = (ctx, next) => {
  };
  
  export const handlePopularReply: Middleware = (ctx, next) => {
@@ -152,7 +186,7 @@ index 8137b3b..84e87dd 100644
      const excludeTypes = ['rcmdOneItem', 'smallCoverV5Ad', 'topicList'];
      message.items = message.items.filter(item => {
          if (item.item.oneofKind === 'smallCoverV5') {
-@@ -113,7 +118,7 @@ export const handlePopularReply: Middleware = (ctx, next) => {
+@@ -113,7 +108,7 @@ export const handlePopularReply: Middleware = (ctx, next) => {
  };
  
  export const handleIpadViewReply: Middleware = (ctx, next) => {
@@ -161,7 +195,24 @@ index 8137b3b..84e87dd 100644
      message.label = undefined;
      message.cmIpad = undefined;
      message.cmConfig = undefined;
-@@ -143,7 +148,7 @@ export const handleIpadViewProgressReply: Middleware = (ctx, next) => {
+@@ -126,111 +121,35 @@ export const handleIpadViewReply: Middleware = (ctx, next) => {
+ };
+ 
+ export const handleIpadViewProgressReply: Middleware = (ctx, next) => {
+-    const { sponsorBlock } = ctx.argument;
+     const message = IpadViewProgressReply.fromBinary(ctx.response.bodyBytes);
+     message.videoGuide = undefined;
+-    if (isSponsorBlockEnabled(sponsorBlock)) {
+-        if (ctx.state.isDanmakuAirborneEffective && message.chronos) {
+-            handleChronos(message.chronos, ctx.state.biliVariant);
+-        }
+-        if (ctx.state.segments && ctx.state.videoDuration) {
+-            message.points = createMergedPoints(message.points, ctx.state.segments, ctx.state.videoDuration);
+-            message.pointPermanent = true;
+-        }
+-    }
+     ctx.response.bodyBytes = IpadViewProgressReply.toBinary(message);
+     return next();
  };
  
  export const handleIpadRelatesFeedReply: Middleware = (ctx, next) => {
@@ -170,9 +221,81 @@ index 8137b3b..84e87dd 100644
      message.list = message.list.filter(item => !item.cm.length);
      ctx.response.bodyBytes = IpadRelatesFeedReply.toBinary(message);
      return next();
-@@ -223,14 +228,14 @@ function getChronosMd5Map(): Record<string, string> {
- }
+ };
  
+-export const handleViewProgressReq: Middleware = async (ctx, next) => {
+-    if (ctx.state.isDanmakuAirborneEffective) {
+-        await fetchBilibili(ctx, 1);
+-        return next();
+-    }
+-    const body = ctx.request.bodyBytes;
+-    const data = body[0] ? ungzip(body.subarray(5)) : body.subarray(5);
+-    const message = ViewProgressReq.fromBinary(data);
+-    const { aid, cid } = message;
+-    const videoId = toBvid(aid);
+-    await Promise.all([fetchBilibili(ctx, 1), fetchSponsorBlock(ctx, videoId, cid)]);
+-    return next();
+-};
+-
+ export const handleViewProgressReply: Middleware = (ctx, next) => {
+-    const { sponsorBlock } = ctx.argument;
+     const message = ViewProgressReply.fromBinary(ctx.response.bodyBytes);
+     message.dm = undefined;
+-    if (isSponsorBlockEnabled(sponsorBlock)) {
+-        if (ctx.state.isDanmakuAirborneEffective && message.chronos) {
+-            handleChronos(message.chronos, ctx.state.biliVariant);
+-        }
+-        if (ctx.state.segments && ctx.state.videoDuration) {
+-            if (!message.videoGuide) {
+-                message.videoGuide = {};
+-            }
+-            if (!message.videoGuide.videoPoint) {
+-                message.videoGuide.videoPoint = { points: [], pointPermanent: true };
+-            }
+-            message.videoGuide.videoPoint.points = createMergedPoints(
+-                message.videoGuide.videoPoint.points,
+-                ctx.state.segments,
+-                ctx.state.videoDuration
+-            );
+-            message.videoGuide.videoPoint.pointPermanent = true;
+-        }
+-    }
+     ctx.response.bodyBytes = ViewProgressReply.toBinary(message);
+     return next();
+ };
+ 
+-function isSponsorBlockEnabled(value: string | boolean): boolean {
+-    return Boolean(value && value !== '#');
+-}
+-
+-function handleChronos(chronos: Chronos, variant: string): void {
+-    const chronosMd5Map = getChronosMd5Map();
+-    let processedMd5 = chronosMd5Map[chronos.md5];
+-    if (!processedMd5) {
+-        processedMd5 = chronosMd5Map[variant] || chronosMd5Map.universal;
+-        Logger.warn(
+-            `MD5 mismatch detected. Received: ${chronos.md5}; File: ${chronos.file}.`,
+-            'Please update the app or script to the latest version.',
+-            'If you are already using the latest version, please contact the author for adjustments.'
+-        );
+-    }
+-    chronos.md5 = processedMd5;
+-    chronos.file = `https://raw.githubusercontent.com/kokoryh/chronos/refs/heads/master/${processedMd5}.zip`;
+-    chronos.sign = undefined;
+-}
+-
+-function getChronosMd5Map(): Record<string, string> {
+-    return {
+-        universal: '106d21a147f49e9d4ef86e2e8523474f',
+-        hd2: 'e5a968f1a5055bbe5c12e67b100a6dcb',
+-        inter: '8c3feda2e92bf60e8a7aeade1a231586',
+-        '5bca6725b04c018358e69be749f0ee11': '106d21a147f49e9d4ef86e2e8523474f', // universal 3.11.0
+-        '45b564f5ba1fdd3746406937059addd8': 'e5a968f1a5055bbe5c12e67b100a6dcb', // hd 3.8.20
+-        '325e7073ffc6fb5263682fecdcd1058f': '932002070dc1b51241198a074d2279fc', // hd 2.7.4
+-        '3a14beddd23328eaddfe9f0eb048d713': '8c3feda2e92bf60e8a7aeade1a231586', // inter 2.7.3
+-    };
+-}
+-
  export const handleRelatesFeedReply: Middleware = (ctx, next) => {
 -    const message = RelatesFeedReply.fromBinary(ctx.response.bodyBytes);
 +    const message = RelatesFeedReply.fromBinary(filterRelatesFeed(ctx.response.bodyBytes, parseKeywordConfig(ctx.argument)));
@@ -187,7 +310,7 @@ index 8137b3b..84e87dd 100644
      message.cm = undefined;
      if (message.reqUser) message.reqUser.elecPlusBtn = undefined;
      message.tab?.tabModule.forEach(tabModule => {
-@@ -242,7 +247,7 @@ export const handleViewReply: Middleware = (ctx, next) => {
+@@ -242,7 +161,7 @@ export const handleViewReply: Middleware = (ctx, next) => {
  };
  
  export const handleAIRelateAsyncReply: Middleware = (ctx, next) => {
@@ -196,7 +319,7 @@ index 8137b3b..84e87dd 100644
      message.cm = undefined;
      if (message.module) {
          message.module.modules = handleViewModules(message.module.modules);
-@@ -331,13 +336,18 @@ export const handleIpadPlayViewReply: Middleware = (ctx, next) => {
+@@ -331,37 +250,24 @@ export const handleIpadPlayViewReply: Middleware = (ctx, next) => {
  };
  
  export const handleSearchAllResponse: Middleware = (ctx, next) => {
@@ -208,14 +331,103 @@ index 8137b3b..84e87dd 100644
      return next();
  };
  
+-export const fetchUpstream: Middleware = async (ctx, next) => {
+-    await fetchBilibili(ctx);
 +export const handleSearchSuggestResponse: Middleware = (ctx, next) => {
 +    ctx.response.bodyBytes = filterSuggest(ctx.response.bodyBytes, parseKeywordConfig(ctx.argument));
-+    return next();
-+};
-+
- export const fetchUpstream: Middleware = async (ctx, next) => {
-     await fetchBilibili(ctx);
      return next();
+ };
+ 
+-export const handleDmSegMobileReq: Middleware = async (ctx, next) => {
+-    if (!ctx.state.isDanmakuAirborneEffective) {
+-        exit();
+-    }
+-    const body = ctx.request.bodyBytes;
+-    const data = body[0] ? ungzip(body.subarray(5)) : body.subarray(5);
+-    const message = DmSegMobileReq.fromBinary(data);
+-    if (message.type !== 1) {
+-        exit();
+-    }
+-    const { pid, oid } = message;
+-    const videoId = toBvid(pid);
+-    await Promise.all([fetchBilibili(ctx, 1), fetchSponsorBlock(ctx, videoId, oid)]);
+-    if (ctx.state.segments) {
+-        return next();
+-    }
++export const fetchUpstream: Middleware = async (ctx, next) => {
++    await fetchBilibili(ctx);
++    return next();
+ };
+ 
+-async function fetchBilibili(ctx: Context<State>, maxAttempts = 2) {
++async function fetchBilibili(ctx: Context, maxAttempts = 2) {
+     const { method, url: sourceUrl, headers, bodyBytes } = ctx.request;
+     const url = new URL(sourceUrl);
+     const hosts = ['grpc.biliapi.net', 'app.bilibili.com'];
+@@ -404,63 +310,3 @@ async function fetchBilibili(ctx: Context<State>, maxAttempts = 2) {
+ 
+     exit(1);
+ }
+-
+-async function fetchSponsorBlock(ctx: Context<State>, videoId: string, cid: string): Promise<void> {
+-    try {
+-        const { status, body } = await fetchSkipSegments(ctx, videoId, cid);
+-
+-        Logger.debug('[SponsorBlock]', { videoId, status, body });
+-
+-        if (status !== 200 || !body || body === '[]') {
+-            return;
+-        }
+-
+-        const { segments, videoDuration } = parseSegments(body, !ctx.state.isDanmakuAirborneEffective);
+-        if (segments.length) {
+-            ctx.state.segments = segments;
+-            ctx.state.videoDuration = videoDuration;
+-        }
+-    } catch (e) {
+-        Logger.info('[SponsorBlock]', e);
+-        return;
+-    }
+-}
+-
+-export const handleDmSegMobileReply: Middleware = (ctx, next) => {
+-    const message = DmSegMobileReply.fromBinary(ctx.response.bodyBytes);
+-    if (ctx.state.segments) {
+-        message.elems.push(...createAirborneDanmaku(ctx.state.segments));
+-    }
+-    ctx.response.bodyBytes = DmSegMobileReply.toBinary(message);
+-    return next();
+-};
+-
+-function createAirborneDanmaku(segments: number[][]): DanmakuElem[] {
+-    const offset = 2000;
+-    return segments.map((segment, index) => {
+-        const id = String(index + 1);
+-        const start = Math.floor(segment[0] * 1000) + offset;
+-        const end = Math.floor(segment[1] * 1000);
+-        return {
+-            id,
+-            progress: start,
+-            mode: 5,
+-            fontsize: 50,
+-            color: 16777215,
+-            midHash: '1948dd5d',
+-            content: '空指部已就位',
+-            ctime: '1735660800',
+-            weight: 11,
+-            action: `airborne:${end}`,
+-            pool: 0,
+-            idStr: id,
+-            attr: 1310724,
+-            animation: '',
+-            extra: '',
+-            colorful: DmColorfulType.NONE_TYPE,
+-            type: 1,
+-            oid: '212364987',
+-            dmFrom: 1,
+-        };
+-    });
+-}
 diff --git a/src/script/bilibili/protobuf/keyword-filter.ts b/src/script/bilibili/protobuf/keyword-filter.ts
 new file mode 100644
 index 0000000..683aebb
@@ -502,6 +714,108 @@ index 0000000..683aebb
 +    return filterRepeated(message, 2, suggestion => textEntries(suggestion, 4)
 +        .some(entry => containsKeyword(entry.value, config.searchResultKeywords)));
 +}
+diff --git a/src/script/bilibili/protobuf/middleware.ts b/src/script/bilibili/protobuf/middleware.ts
+index 868b6bd..d6fc0c2 100644
+--- a/src/script/bilibili/protobuf/middleware.ts
++++ b/src/script/bilibili/protobuf/middleware.ts
+@@ -1,54 +1,17 @@
+ import { setupArgumentFactory, Middleware as CoreMiddleware } from '@core/middleware';
+ 
+-export enum BiliVariant {
+-    UNIVERSAL = 'universal',
+-    BLUE = 'blue',
+-    OVERSEAS = 'overseas',
+-    INTER = 'inter',
+-    HD2 = 'hd2',
+-}
+-
+-export interface State {
+-    biliVariant: BiliVariant;
+-    biliVersion: number;
+-    isDanmakuAirborneEffective: boolean;
+-    segments?: [number, number][];
+-    videoDuration: number;
+-}
+-
+ export interface Argument {
+     displayUpList: 'auto' | 'show' | 'hide';
+     purifyComment: boolean | number;
+-    sponsorBlock: boolean | string;
+ }
+ 
+-export type Middleware = CoreMiddleware<State, Argument>;
++export type Middleware = CoreMiddleware<object, Argument>;
+ 
+ export const setupArgument: Middleware = setupArgumentFactory<Argument>({
+     displayUpList: 'show',
+     purifyComment: true,
+-    sponsorBlock: true,
+ });
+ 
+-export const parseUserAgent: Middleware = (ctx, next) => {
+-    ctx.state.biliVariant = BiliVariant.UNIVERSAL;
+-    ctx.state.biliVersion = 0;
+-    ctx.state.isDanmakuAirborneEffective = false;
+-
+-    const ua = ctx.request.headers['user-agent'] || '';
+-    const match = ua.match(/bili-(?<variant>[^/]+)\/(?<version>\d+)/);
+-    if (match?.groups) {
+-        ctx.state.biliVariant = match.groups.variant as BiliVariant;
+-        ctx.state.biliVersion = Number(match.groups.version);
+-    }
+-
+-    if (ctx.state.biliVersion < 91700000) {
+-        ctx.state.isDanmakuAirborneEffective = true;
+-    }
+-
+-    return next();
+-};
+-
+ export const fixResponseHeaders: Middleware = (ctx, next) => {
+     return next().then(() => {
+         if (ctx.response.h2_trailers !== undefined) {
+diff --git a/src/script/bilibili/protobuf/request/router.ts b/src/script/bilibili/protobuf/request/router.ts
+index 3ca5918..2ea9afb 100644
+--- a/src/script/bilibili/protobuf/request/router.ts
++++ b/src/script/bilibili/protobuf/request/router.ts
+@@ -1,15 +1,9 @@
+ import { matchUrlSuffix, Router } from '@core/router';
+ import { transformGrpcResponse } from '@core/middleware';
+-import { parseUserAgent } from '../middleware';
+ import {
+     fetchUpstream,
+-    handleDmSegMobileReq,
+-    handleDmSegMobileReply,
+     handleMainListReply,
+     handleViewReply,
+-    handleViewProgressReq,
+-    handleViewProgressReply,
+-    handleIpadViewProgressReply,
+ } from '../handler';
+ // import {
+ //     handleDefaultWordsReq,
+@@ -22,21 +16,6 @@ const router = new Router({
+     matchPath: matchUrlSuffix,
+ });
+ 
+-router.post(
+-    'view.v1.View/ViewProgress',
+-    parseUserAgent,
+-    handleViewProgressReq,
+-    transformGrpcResponse,
+-    handleIpadViewProgressReply
+-);
+-router.post(
+-    'viewunite.v1.View/ViewProgress',
+-    parseUserAgent,
+-    handleViewProgressReq,
+-    transformGrpcResponse,
+-    handleViewProgressReply
+-);
+-router.post('v1.DM/DmSegMobile', parseUserAgent, handleDmSegMobileReq, transformGrpcResponse, handleDmSegMobileReply);
+ router.post('viewunite.v1.View/View', fetchUpstream, transformGrpcResponse, handleViewReply);
+ router.post('v1.Reply/MainList', fetchUpstream, transformGrpcResponse, handleMainListReply);
+ 
 diff --git a/src/script/bilibili/protobuf/response/app.ts b/src/script/bilibili/protobuf/response/app.ts
 index 3e4c02a..ae42f8b 100644
 --- a/src/script/bilibili/protobuf/response/app.ts
@@ -520,17 +834,16 @@ index 3e4c02a..ae42f8b 100644
  
  export { app };
 diff --git a/src/script/bilibili/protobuf/response/router.ts b/src/script/bilibili/protobuf/response/router.ts
-index 6ff4476..9cb6f32 100644
+index 6ff4476..80e8094 100644
 --- a/src/script/bilibili/protobuf/response/router.ts
 +++ b/src/script/bilibili/protobuf/response/router.ts
-@@ -1,5 +1,5 @@
+@@ -1,5 +1,4 @@
  import { matchUrlSuffix, Router } from '@core/router';
 -import { parseUserAgent, setupArgument } from '../middleware';
-+import { parseUserAgent } from '../middleware';
  import {
      handleDynAllReply,
      handlePlayViewUniteReply,
-@@ -16,6 +16,7 @@ import {
+@@ -16,6 +15,7 @@ import {
      handleMainListReply,
      handleIpadPlayViewReply,
      handleSearchAllResponse,
@@ -538,7 +851,7 @@ index 6ff4476..9cb6f32 100644
  } from '../handler';
  // import { handleDefaultWordsReply, handleModeStatusReply, handleTFInfoReply } from '../deprecated-handler';
  
-@@ -23,21 +24,22 @@ const router = new Router({
+@@ -23,21 +23,22 @@ const router = new Router({
      matchPath: matchUrlSuffix,
  });
  
@@ -549,10 +862,10 @@ index 6ff4476..9cb6f32 100644
  router.post('v1.Popular/Index', handlePopularReply);
  router.post('view.v1.View/View', handleIpadViewReply);
 -router.post('view.v1.View/ViewProgress', setupArgument, parseUserAgent, handleIpadViewProgressReply);
-+router.post('view.v1.View/ViewProgress', parseUserAgent, handleIpadViewProgressReply);
++router.post('view.v1.View/ViewProgress', handleIpadViewProgressReply);
  router.post('view.v1.View/RelatesFeed', handleIpadRelatesFeedReply);
 -router.post('viewunite.v1.View/ViewProgress', setupArgument, parseUserAgent, handleViewProgressReply);
-+router.post('viewunite.v1.View/ViewProgress', parseUserAgent, handleViewProgressReply);
++router.post('viewunite.v1.View/ViewProgress', handleViewProgressReply);
  router.post('viewunite.v1.View/RelatesFeed', handleRelatesFeedReply);
  router.post('viewunite.v1.View/View', handleViewReply);
  router.post('viewunite.v1.View/AIRelateAsync', handleAIRelateAsyncReply);
