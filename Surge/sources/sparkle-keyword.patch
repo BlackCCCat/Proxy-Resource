@@ -122,8 +122,115 @@ index 0000000..2366399
 +    const normalized = up.replace(/^(UP主|频道)[:：]/, '').replace(/\s+/g, ' ').trim().toLocaleLowerCase();
 +    return config.blockedUps.includes(normalized);
 +}
+diff --git a/src/script/bilibili/protobuf/airborne.ts b/src/script/bilibili/protobuf/airborne.ts
+new file mode 100644
+index 0000000..ad747a8
+--- /dev/null
++++ b/src/script/bilibili/protobuf/airborne.ts
+@@ -0,0 +1,101 @@
++import { VideoPoint, ViewProgressReq } from '@proto/bilibili/app/viewunite/v1/view';
++import { Context } from '@core/context';
++import { exit } from '@core/process';
++import { toBvid, ungzip } from '@/utils';
++import { Argument, Middleware } from './middleware';
++import { createMergedPoints, parseSegments } from './utils';
++
++type ScriptContext = Context<object, Argument>;
++type SegmentData = ReturnType<typeof parseSegments>;
++type TimedValue<T> = { key: string; expires: number; value: T };
++
++const pendingKey = 'BilibiliUnion.airborne.pending';
++const cacheKey = 'BilibiliUnion.airborne.segments';
++const maxEntries = 32;
++
++function readEntries<T>(ctx: ScriptContext, storeKey: string): TimedValue<T>[] {
++    const entries = JSON.parse(ctx.getVal(storeKey) ?? '[]') as TimedValue<T>[];
++    return entries.filter(entry => entry.expires > Date.now());
++}
++
++function remember<T>(ctx: ScriptContext, storeKey: string, key: string, value: T, ttl: number): void {
++    const entries = readEntries<T>(ctx, storeKey).filter(entry => entry.key !== key);
++    entries.push({ key, expires: Date.now() + ttl, value });
++    ctx.setVal(storeKey, JSON.stringify(entries.slice(-maxEntries)));
++}
++
++function requestID(ctx: ScriptContext): string | undefined {
++    return (ctx.request as { id?: string }).id;
++}
++
++export const rememberProgressRequest: Middleware = ctx => {
++    if (ctx.argument.airborne !== '1') exit();
++    try {
++        const id = requestID(ctx);
++        const body = ctx.request.bodyBytes;
++        if (id && body?.length > 5 && body[0] <= 1 &&
++            new DataView(body.buffer, body.byteOffset, body.byteLength).getUint32(1) === body.length - 5) {
++            const payload = body.subarray(5);
++            const { aid, cid } = ViewProgressReq.fromBinary(body[0] ? ungzip(payload) : payload);
++            if (/^[1-9]\d{0,15}$/.test(aid) && BigInt(aid) < (1n << 51n) && /^[1-9]\d{0,18}$/.test(cid)) {
++                remember(ctx, pendingKey, id, { bvid: toBvid(aid), cid }, 60_000);
++            }
++        }
++    } catch {
++        // The original request must proceed even if its body or storage is unavailable.
++    }
++    exit();
++};
++
++async function loadAirborneSegments(ctx: ScriptContext): Promise<SegmentData | null> {
++    const id = requestID(ctx);
++    if (ctx.argument.airborne !== '1' || !id || ctx.response.status !== 200) return null;
++    try {
++        const pending = readEntries<{ bvid: string; cid: string }>(ctx, pendingKey).find(entry => entry.key === id);
++        if (!pending) return null;
++        const { bvid, cid } = pending.value;
++        const key = bvid + ':' + cid;
++        const cached = readEntries<SegmentData | null>(ctx, cacheKey).find(entry => entry.key === key);
++        if (cached) return cached.value;
++
++        const url = new URL('https://bsb.prts.cc/api/skipSegments');
++        url.searchParams.set('videoID', bvid);
++        url.searchParams.set('cid', cid);
++        url.searchParams.set('category', 'sponsor');
++        const request = {
++            method: 'get', url: url.toString(), headers: {}, timeout: 1,
++            'auto-cookie': false, 'auto-redirect': false,
++        };
++        const { status, body } = await ctx.fetch(request);
++        if (status !== 200 && status !== 404) return null;
++        if (status === 200 && (typeof body !== 'string' || body.length > 65_536)) return null;
++
++        const data: unknown = status === 404 ? [] : JSON.parse(body);
++        if (!Array.isArray(data) || data.length > 256) return null;
++        const items = data.filter(item => {
++            if (!item || String(item.cid) !== cid || item.category !== 'sponsor' || item.actionType !== 'skip') return false;
++            const { segment, videoDuration } = item;
++            return Number.isFinite(videoDuration) && videoDuration >= 1 && Array.isArray(segment) &&
++                segment.length === 2 && segment.every(Number.isFinite) &&
++                segment[0] >= 0 && segment[0] < segment[1] && Math.ceil(segment[1]) <= Math.floor(videoDuration);
++        });
++        const duration = items[0]?.videoDuration;
++        if (items.some(item => Math.floor(item.videoDuration) !== Math.floor(duration))) return null;
++        const parsed = parseSegments(JSON.stringify(items), true);
++        const result = parsed.segments.length ? parsed : null;
++        remember(ctx, cacheKey, key, result, result ? 600_000 : 60_000);
++        return result;
++    } catch {
++        return null;
++    }
++}
++
++export async function getAirbornePoints(ctx: ScriptContext, points: VideoPoint[]): Promise<VideoPoint[] | undefined> {
++    const data = await loadAirborneSegments(ctx);
++    if (!data) return;
++    // Sparkle's chapter merger discards discontinuous chapters, so keep the original layout in that case.
++    const last = points.at(-1);
++    if (last && (Number(last.to) !== data.videoDuration || points.some((point, i) =>
++        point.from !== (points[i - 1]?.to ?? '0') || Number(point.to) <= Number(point.from)))) return;
++    return createMergedPoints(points, data.segments, data.videoDuration);
++}
 diff --git a/src/script/bilibili/protobuf/handler.ts b/src/script/bilibili/protobuf/handler.ts
-index 8137b3b..5217145 100644
+index 8137b3b..58cb4ff 100644
 --- a/src/script/bilibili/protobuf/handler.ts
 +++ b/src/script/bilibili/protobuf/handler.ts
 @@ -3,7 +3,6 @@ import { PlayViewUniteReply } from '@proto/bilibili/app/playerunite/v1/player';
@@ -134,7 +241,7 @@ index 8137b3b..5217145 100644
      ViewReply as IpadViewReply,
      ViewProgressReply as IpadViewProgressReply,
      RelatesFeedReply as IpadRelatesFeedReply,
-@@ -13,33 +12,29 @@ import {
+@@ -13,33 +12,30 @@ import {
      RelateCardType,
      RelatesFeedReply,
      ViewReply,
@@ -164,6 +271,7 @@ index 8137b3b..5217145 100644
 -import { createMergedPoints, parseSegments } from './utils';
 +import { getDevice } from '@/utils';
 +import { Middleware } from './middleware';
++import { getAirbornePoints } from './airborne';
 +import { parseKeywordConfig } from '../keyword';
 +import {
 +    filterDynamic, filterIpadRelatesFeed, filterIpadView, filterPopular,
@@ -177,7 +285,7 @@ index 8137b3b..5217145 100644
      message.topicList = undefined;
      if (message.dynamicList) {
          const excludeTypes = [DynamicType.AD, DynamicType.LIVE_RCMD];
-@@ -99,7 +94,7 @@ export const handlePlayViewReply: Middleware = (ctx, next) => {
+@@ -99,7 +95,7 @@ export const handlePlayViewReply: Middleware = (ctx, next) => {
  };
  
  export const handlePopularReply: Middleware = (ctx, next) => {
@@ -186,7 +294,7 @@ index 8137b3b..5217145 100644
      const excludeTypes = ['rcmdOneItem', 'smallCoverV5Ad', 'topicList'];
      message.items = message.items.filter(item => {
          if (item.item.oneofKind === 'smallCoverV5') {
-@@ -113,7 +108,7 @@ export const handlePopularReply: Middleware = (ctx, next) => {
+@@ -113,7 +109,7 @@ export const handlePopularReply: Middleware = (ctx, next) => {
  };
  
  export const handleIpadViewReply: Middleware = (ctx, next) => {
@@ -195,11 +303,13 @@ index 8137b3b..5217145 100644
      message.label = undefined;
      message.cmIpad = undefined;
      message.cmConfig = undefined;
-@@ -126,111 +121,35 @@ export const handleIpadViewReply: Middleware = (ctx, next) => {
+@@ -125,16 +121,13 @@ export const handleIpadViewReply: Middleware = (ctx, next) => {
+     return next();
  };
  
- export const handleIpadViewProgressReply: Middleware = (ctx, next) => {
+-export const handleIpadViewProgressReply: Middleware = (ctx, next) => {
 -    const { sponsorBlock } = ctx.argument;
++export const handleIpadViewProgressReply: Middleware = async (ctx, next) => {
      const message = IpadViewProgressReply.fromBinary(ctx.response.bodyBytes);
      message.videoGuide = undefined;
 -    if (isSponsorBlockEnabled(sponsorBlock)) {
@@ -208,11 +318,14 @@ index 8137b3b..5217145 100644
 -        }
 -        if (ctx.state.segments && ctx.state.videoDuration) {
 -            message.points = createMergedPoints(message.points, ctx.state.segments, ctx.state.videoDuration);
--            message.pointPermanent = true;
--        }
--    }
-     ctx.response.bodyBytes = IpadViewProgressReply.toBinary(message);
-     return next();
++    if (ctx.argument.airborne === '1') {
++        const points = await getAirbornePoints(ctx, message.points);
++        if (points) {
++            message.points = points;
+             message.pointPermanent = true;
+         }
+     }
+@@ -143,94 +136,37 @@ export const handleIpadViewProgressReply: Middleware = (ctx, next) => {
  };
  
  export const handleIpadRelatesFeedReply: Middleware = (ctx, next) => {
@@ -237,8 +350,9 @@ index 8137b3b..5217145 100644
 -    return next();
 -};
 -
- export const handleViewProgressReply: Middleware = (ctx, next) => {
+-export const handleViewProgressReply: Middleware = (ctx, next) => {
 -    const { sponsorBlock } = ctx.argument;
++export const handleViewProgressReply: Middleware = async (ctx, next) => {
      const message = ViewProgressReply.fromBinary(ctx.response.bodyBytes);
      message.dm = undefined;
 -    if (isSponsorBlockEnabled(sponsorBlock)) {
@@ -258,8 +372,15 @@ index 8137b3b..5217145 100644
 -                ctx.state.videoDuration
 -            );
 -            message.videoGuide.videoPoint.pointPermanent = true;
--        }
--    }
++    if (ctx.argument.airborne === '1') {
++        const points = await getAirbornePoints(ctx, message.videoGuide?.videoPoint?.points ?? []);
++        if (points) {
++            const guide = message.videoGuide ??= {};
++            const videoPoint = guide.videoPoint ??= { points: [], pointPermanent: false };
++            videoPoint.points = points;
++            videoPoint.pointPermanent = true;
+         }
+     }
      ctx.response.bodyBytes = ViewProgressReply.toBinary(message);
      return next();
  };
@@ -310,7 +431,7 @@ index 8137b3b..5217145 100644
      message.cm = undefined;
      if (message.reqUser) message.reqUser.elecPlusBtn = undefined;
      message.tab?.tabModule.forEach(tabModule => {
-@@ -242,7 +161,7 @@ export const handleViewReply: Middleware = (ctx, next) => {
+@@ -242,7 +178,7 @@ export const handleViewReply: Middleware = (ctx, next) => {
  };
  
  export const handleAIRelateAsyncReply: Middleware = (ctx, next) => {
@@ -319,7 +440,7 @@ index 8137b3b..5217145 100644
      message.cm = undefined;
      if (message.module) {
          message.module.modules = handleViewModules(message.module.modules);
-@@ -331,37 +250,24 @@ export const handleIpadPlayViewReply: Middleware = (ctx, next) => {
+@@ -331,37 +267,24 @@ export const handleIpadPlayViewReply: Middleware = (ctx, next) => {
  };
  
  export const handleSearchAllResponse: Middleware = (ctx, next) => {
@@ -364,7 +485,7 @@ index 8137b3b..5217145 100644
      const { method, url: sourceUrl, headers, bodyBytes } = ctx.request;
      const url = new URL(sourceUrl);
      const hosts = ['grpc.biliapi.net', 'app.bilibili.com'];
-@@ -404,63 +310,3 @@ async function fetchBilibili(ctx: Context<State>, maxAttempts = 2) {
+@@ -404,63 +327,3 @@ async function fetchBilibili(ctx: Context<State>, maxAttempts = 2) {
  
      exit(1);
  }
@@ -715,10 +836,10 @@ index 0000000..683aebb
 +        .some(entry => containsKeyword(entry.value, config.searchResultKeywords)));
 +}
 diff --git a/src/script/bilibili/protobuf/middleware.ts b/src/script/bilibili/protobuf/middleware.ts
-index 868b6bd..d6fc0c2 100644
+index 868b6bd..2bde1d7 100644
 --- a/src/script/bilibili/protobuf/middleware.ts
 +++ b/src/script/bilibili/protobuf/middleware.ts
-@@ -1,54 +1,17 @@
+@@ -1,54 +1,18 @@
  import { setupArgumentFactory, Middleware as CoreMiddleware } from '@core/middleware';
  
 -export enum BiliVariant {
@@ -741,6 +862,7 @@ index 868b6bd..d6fc0c2 100644
      displayUpList: 'auto' | 'show' | 'hide';
      purifyComment: boolean | number;
 -    sponsorBlock: boolean | string;
++    airborne?: string;
  }
  
 -export type Middleware = CoreMiddleware<State, Argument>;
@@ -775,13 +897,14 @@ index 868b6bd..d6fc0c2 100644
      return next().then(() => {
          if (ctx.response.h2_trailers !== undefined) {
 diff --git a/src/script/bilibili/protobuf/request/router.ts b/src/script/bilibili/protobuf/request/router.ts
-index 3ca5918..2ea9afb 100644
+index 3ca5918..30deaed 100644
 --- a/src/script/bilibili/protobuf/request/router.ts
 +++ b/src/script/bilibili/protobuf/request/router.ts
-@@ -1,15 +1,9 @@
+@@ -1,15 +1,10 @@
  import { matchUrlSuffix, Router } from '@core/router';
  import { transformGrpcResponse } from '@core/middleware';
 -import { parseUserAgent } from '../middleware';
++import { rememberProgressRequest } from '../airborne';
  import {
      fetchUpstream,
 -    handleDmSegMobileReq,
@@ -794,7 +917,7 @@ index 3ca5918..2ea9afb 100644
  } from '../handler';
  // import {
  //     handleDefaultWordsReq,
-@@ -22,21 +16,6 @@ const router = new Router({
+@@ -22,21 +17,7 @@ const router = new Router({
      matchPath: matchUrlSuffix,
  });
  
@@ -813,6 +936,7 @@ index 3ca5918..2ea9afb 100644
 -    handleViewProgressReply
 -);
 -router.post('v1.DM/DmSegMobile', parseUserAgent, handleDmSegMobileReq, transformGrpcResponse, handleDmSegMobileReply);
++router.post(['view.v1.View/ViewProgress', 'viewunite.v1.View/ViewProgress'], rememberProgressRequest);
  router.post('viewunite.v1.View/View', fetchUpstream, transformGrpcResponse, handleViewReply);
  router.post('v1.Reply/MainList', fetchUpstream, transformGrpcResponse, handleMainListReply);
  
