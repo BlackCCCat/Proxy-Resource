@@ -130,6 +130,13 @@ http:
   - ^https://api\.bilibili\.com/pgc/view/v2/app/season\? response-jq del(.data.payment)
   - ^https://api\.bilibili\.com/pgc/page/channel\? response-jq .data.modules |= map(select(.type != "TIP") | if .type == "BANNER" then .module_data.items |= map(select(.url | startswith("https://www.bilibili.com/blackboard/era/") | not)) else . end)
   script:
+  - name: BilibiliUnion.chapterCover
+    match: ^https://app\.bilibili\.com/__bilibili_union/chapter/v1/[A-Za-z0-9/-]+\.png$
+    type: request
+    require-body: false
+    binary-mode: true
+    timeout: 4
+    engine: webkit
   - name: BilibiliUnion.airborne
     match: ^https://(?:grpc\.biliapi\.net|app\.bilibili\.com)/bilibili\.app\.view(?:unite)?\.v1\.View/ViewProgress$
     type: request
@@ -172,6 +179,9 @@ http:
     binary-mode: true
     argument: '{"displayUpList":${args.displayUpList|json},"purifyComment":${args.purifyComment|json},"logLevel":${args.logLevel|json},"titleKeywords":${args.titleKeywords|json},"blockedUps":${args.blockedUps|json},"dynamicKeywords":${args.dynamicKeywords|json},"searchResultKeywords":${args.searchResultKeywords|json},"airborne":${args.airborne|json},"preserveGrpcStatus":true}'
 script-providers:
+  BilibiliUnion.chapterCover:
+    url: https://raw.githubusercontent.com/BlackCCCat/Proxy-Resource/main/Shared/scripts/bilibili.cover.js
+    interval: 86400
   BilibiliUnion.airborne:
     url: https://raw.githubusercontent.com/BlackCCCat/Proxy-Resource/main/Shared/scripts/bilibili.protobuf.request.js
     interval: 86400

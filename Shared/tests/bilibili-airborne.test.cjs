@@ -10,16 +10,40 @@ const responseScript = readFileSync(path.join(__dirname, '../scripts/bilibili.pr
 
 // Serialized ViewProgress messages for BV1bY4y1v7Mb / CID 564881041.
 const requestBody = '08d7f891b0021091cdad8d02';
+const segmentHosts = ['bsb.prts.cc', 'bsb.yqu.moe', 'bsb.9612306.xyz'];
 const chronos = '12440a086f726967696e616c122468747470733a2f2f6578616d706c652e696e76616c69642f6f726967696e616c2e7a69701a126f726967696e616c2d7369676e6174757265';
+const generated = ['0802180f2206e6ada3e78987', '0802100f18212206e5b9bfe5918a', '0802102118a7052206e6ada3e78987'];
+const nativeCover = 'https://i0.hdslb.com/bfs/vchapter/564881041_0.jpg';
+const newCover = time => 'https://app.bilibili.com/__bilibili_union/chapter/v1/BV1bY4y1v7Mb/564881041/' + time + '/0-15-33.png';
+
+function field(number, bytes) {
+    const tag = number * 8 + 2;
+    const size = bytes.length;
+    const length = size < 128 ? [size] : [128 | size % 128, size >>> 7];
+    return Buffer.concat([Buffer.from([tag, ...length]), bytes]);
+}
+
+function points(chapters, number = 1) {
+    return Buffer.concat(chapters.map(([hex, cover]) => field(number, Buffer.concat([
+        Buffer.from(hex, 'hex'), field(5, Buffer.from(cover)),
+    ]))));
+}
+
+function phoneReply(chapters, permanent) {
+    const videoPoints = Buffer.concat([points(chapters), Buffer.from(permanent ? '1801' : '', 'hex')]);
+    return field(1, field(2, videoPoints)).toString('hex') + chronos;
+}
+
+const chapters = generated.map((hex, i) => [hex, newCover([0, 15, 33][i])]);
 const phone = {
     route: 'viewunite.v1.View',
     original: chronos + '220109',
-    marked: '0a3312310a0c0802180f2206e6ada3e789870a0e0802100f18212206e5b9bfe5918a0a0f0802102118a7052206e6ada3e789871801' + chronos,
+    marked: phoneReply(chapters, true),
 };
 const pad = {
     route: 'view.v1.View',
     original: '0a0109' + chronos,
-    marked: chronos + '220c0802180f2206e6ada3e78987220e0802100f18212206e5b9bfe5918a220f0802102118a7052206e6ada3e789873001',
+    marked: chronos + points(chapters, 4).toString('hex') + '3001',
 };
 
 function grpc(hex, compressed = false) {
@@ -62,7 +86,8 @@ function harness(t, platform = 'surge') {
                     },
                     get(options, callback) {
                         calls.push(options);
-                        if (mockResult instanceof Error) callback(mockResult);
+                        if (typeof mockResult === 'function') mockResult(options, callback);
+                        else if (mockResult instanceof Error) callback(mockResult);
                         else callback(null, { status: 200 }, JSON.stringify(mockResult ?? [lookup]));
                     },
                 },
@@ -91,10 +116,43 @@ test('写入手机和平板章节并保留 Chronos，重复播放命中缓存', 
     const { exercise, calls } = harness(t);
     assert.equal(await exercise(phone, 'request-1'), Buffer.from(grpc(phone.marked)).toString('hex'));
     assert.equal(await exercise(pad, 'request-2'), Buffer.from(grpc(pad.marked)).toString('hex'));
-    assert.equal(calls.length, 1);
-    assert.equal(calls[0].url, 'https://bsb.prts.cc/api/skipSegments?videoID=BV1bY4y1v7Mb&cid=564881041&category=sponsor');
-    assert.equal(calls[0].timeout, 1);
-    assert.equal(Object.keys(calls[0].headers).length, 0);
+    assert.deepEqual(calls.map(call => call.url), segmentHosts.map(host =>
+        `https://${host}/api/skipSegments?videoID=BV1bY4y1v7Mb&cid=564881041&category=sponsor`));
+    assert.ok(calls.every(call => call.timeout === 1 && Object.keys(call.headers).length === 0));
+});
+
+test('主节点无响应时采用首个有效镜像，提前返回的空结果不会挡住章节', async t => {
+    const { exercise, calls, lookup } = harness(t);
+    const query = (options, callback) => {
+        const { hostname } = new URL(options.url);
+        if (hostname === segmentHosts[0]) return;
+        if (hostname === segmentHosts[1]) callback(null, { status: 404 }, '');
+        else setImmediate(() => callback(null, { status: 200 }, JSON.stringify([lookup])));
+    };
+    assert.equal(await exercise(phone, 'fallback', '1', query), Buffer.from(grpc(phone.marked)).toString('hex'));
+    assert.equal(await exercise(phone, 'cached', '1', query), Buffer.from(grpc(phone.marked)).toString('hex'));
+    assert.equal(calls.length, segmentHosts.length);
+});
+
+test('同一分 P 同时使用整数和小数时长上报时仍写入章节', async t => {
+    const { exercise, lookup } = harness(t);
+    const result = [{ ...lookup, videoDuration: 678.8695 }, lookup];
+    assert.equal(await exercise(phone, 'fractional-duration', '1', result), Buffer.from(grpc(phone.marked)).toString('hex'));
+    const { exercise: inconsistent } = harness(t);
+    assert.equal(await inconsistent(phone, 'inconsistent-duration', '1', [{ ...lookup, videoDuration: 678 }, {
+        ...lookup, videoDuration: 680,
+    }]), Buffer.from(grpc(chronos)).toString('hex'));
+});
+
+test('复用原生章节封面，只有新增广告使用独立裁图地址', async t => {
+    const { exercise, calls } = harness(t);
+    const original = phoneReply([['080218a7052206e6ada3e78987', nativeCover]], false);
+    const cover = 'https://app.bilibili.com/__bilibili_union/chapter/v1/BV1bY4y1v7Mb/564881041/15/15.png';
+    const expected = phoneReply([
+        [generated[0], nativeCover], [generated[1], cover], [generated[2], nativeCover],
+    ], true);
+    assert.equal(await exercise({ ...phone, original }, 'native-cover'), Buffer.from(grpc(expected)).toString('hex'));
+    assert.equal(calls.length, segmentHosts.length, '播放进度只查片段，不请求封面或拼图');
 });
 
 test('关闭、请求未关联、查询超时和 CID 不匹配时保留原有响应处理', async t => {
@@ -105,7 +163,8 @@ test('关闭、请求未关联、查询超时和 CID 不匹配时保留原有响
     assert.equal(calls.length, 0);
     assert.equal(await exercise(phone, 'timeout', '1', new Error('timeout')), cleaned);
     assert.equal(await exercise(phone, 'other-cid', '1', [{ ...lookup, cid: '1' }]), cleaned);
-    assert.equal(calls.length, 2);
+    assert.equal(await exercise(phone, 'cached-empty', '1'), cleaned);
+    assert.equal(calls.length, 2 * segmentHosts.length);
 });
 
 function progressRequest(fixture = phone) {
@@ -122,7 +181,8 @@ test('Loon 支持开关布尔值并保留 gRPC trailer，只向哔哩哔哩发�
     assert.equal(posts.length, 1);
     assert.equal(posts[0].url, request.url);
     assert.equal(posts[0].alpn, 'h2');
-    assert.equal(calls[0].timeout, 1000);
+    assert.equal(calls.length, segmentHosts.length);
+    assert.ok(calls.every(call => call.timeout === 1000));
 });
 
 test('Stash 通过请求头精确配对，保留原请求且不重发', async t => {
@@ -139,7 +199,7 @@ test('Stash 通过请求头精确配对，保留原请求且不重发', async t 
     assert.equal(calls.length, 0);
     const marked = await run(responseScript, { ...request, ...patched, body: undefined }, true, response);
     assert.deepEqual(marked.body, grpc(phone.marked));
-    assert.equal(calls.length, 1);
+    assert.equal(calls.length, segmentHosts.length);
     assert.equal(posts.length, 0);
 });
 
@@ -167,7 +227,7 @@ test('Egern 原生 ctx 支持 gzip ViewProgress、章节回退和二进制本地
     };
     assert.deepEqual((await run(ctx)).body, grpc(phone.marked));
     assert.deepEqual((await run({ ...ctx, request: { ...ctx.request, body: null } })).body, grpc(chronos));
-    assert.equal(requests, 1);
+    assert.equal(requests, segmentHosts.length);
     const mock = await run({ env: { grpcMock: '0000000000' }, respond: response => response });
     assert.deepEqual(mock.body, grpc(''));
     assert.equal(mock.headers['grpc-status'], '0');

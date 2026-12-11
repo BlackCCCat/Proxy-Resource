@@ -132,6 +132,13 @@ body_rewrites:
     filter: .data.modules |= map(select(.type != "TIP") | if .type == "BANNER" then .module_data.items |= map(select(.url | startswith("https://www.bilibili.com/blackboard/era/") | not)) else . end)
 scriptings:
 - http_request:
+    name: BilibiliUnion.chapterCover
+    match: ^https://app\.bilibili\.com/__bilibili_union/chapter/v1/[A-Za-z0-9/-]+\.png$
+    script_url: https://raw.githubusercontent.com/BlackCCCat/Proxy-Resource/main/Shared/scripts/bilibili.cover.egern.js
+    body_required: false
+    binary_body: true
+    timeout: 4
+- http_request:
     name: BilibiliUnion.grpc-mock-1
     match: ^https://grpc\.biliapi\.net/bilibili\.app\.interface\.v1\.Teenagers/ModeStatus$
     script_url: https://raw.githubusercontent.com/BlackCCCat/Proxy-Resource/main/Shared/scripts/bilibili.egern.js

@@ -1,8 +1,22 @@
 diff --git a/build.ts b/build.ts
-index 79e9c30..5db8ac1 100644
+index 79e9c30..6ef757c 100644
 --- a/build.ts
 +++ b/build.ts
-@@ -47,7 +47,7 @@ async function buildEntry(entryPath: string) {
+@@ -37,17 +37,20 @@ async function buildEntry(entryPath: string) {
+     const filename = relativePath.split(path.sep).join('.').replace('main.', '').replace('ts', 'js');
+     const outPath = path.join(DST_DIR, filename);
+     await fs.mkdir(path.dirname(outPath), { recursive: true });
++    const license = relativePath.startsWith(path.join('bilibili', 'cover') + path.sep)
++        ? '\n/*! JPEG decoder copyright 2011 notmasteryet (Apache-2.0). jpeg-js copyright 2014 Eugene Ware (BSD-3-Clause). */'
++        : '';
+     const result = await esbuild.build({
+         entryPoints: [entryPath],
+         bundle: true,
+         minify: !filename.includes('.dev.'),
+         format: 'esm',
+-        banner: { js: getBanner() },
++        banner: { js: getBanner() + license },
+         sourcemap: false,
          write: false,
      });
      let builtContent = result.outputFiles?.[0]?.text || '';
@@ -11,6 +25,20 @@ index 79e9c30..5db8ac1 100644
          builtContent = await renderTemplate(path.dirname(entryPath), builtContent);
      }
      const builtContentHash = hashContent(builtContent);
+diff --git a/package.json b/package.json
+index e0ef71b..ca3a222 100644
+--- a/package.json
++++ b/package.json
+@@ -10,7 +10,8 @@
+     },
+     "dependencies": {
+         "@protobuf-ts/plugin": "2.11.1",
+-        "fflate": "0.8.3"
++        "fflate": "0.8.3",
++        "jpeg-js": "0.4.4"
+     },
+     "devDependencies": {
+         "@bufbuild/buf": "1.73.0",
 diff --git a/src/core/application.ts b/src/core/application.ts
 index 68f834b..61d68e3 100644
 --- a/src/core/application.ts
@@ -109,6 +137,388 @@ index 138c310..cbd0c10 100644
      await next();
      body = ctx.response.bodyBytes;
      const length = body.length;
+diff --git a/src/script/bilibili/cover/cache.ts b/src/script/bilibili/cover/cache.ts
+new file mode 100644
+index 0000000..a6d9cdd
+--- /dev/null
++++ b/src/script/bilibili/cover/cache.ts
+@@ -0,0 +1,38 @@
++export const coverTTL = 24 * 60 * 60 * 1000;
++export const failedTTL = 60 * 1000;
++const storageKey = 'BilibiliUnion.chapter-covers.v1';
++
++export interface Store {
++    read(key: string): string | null | undefined;
++    write(key: string, value: string): boolean;
++}
++
++export interface CoverEntry {
++    key: string;
++    expires: number;
++    png: string | null;
++}
++
++export function readCovers(store: Store): CoverEntry[] {
++    const raw = store.read(storageKey);
++    if (!raw || raw.length > 540000) return [];
++    try {
++        const entries = JSON.parse(raw) as CoverEntry[];
++        return Array.isArray(entries) ? entries.filter(entry => entry?.expires > Date.now()) : [];
++    } catch {
++        return [];
++    }
++}
++
++export function saveCovers(store: Store, updates: CoverEntry[]): void {
++    const keys = new Set(updates.map(entry => entry.key));
++    const entries = [...updates, ...readCovers(store).filter(entry => !keys.has(entry.key))];
++    const kept: CoverEntry[] = [];
++    let bytes = 0;
++    for (const entry of entries) {
++        bytes += (entry.png?.length ?? 0) + entry.key.length + 50;
++        if (bytes > 512 * 1024 || kept.length >= 48) break;
++        kept.push(entry);
++    }
++    store.write(storageKey, JSON.stringify(kept));
++}
+diff --git a/src/script/bilibili/cover/crop.ts b/src/script/bilibili/cover/crop.ts
+new file mode 100644
+index 0000000..80ae387
+--- /dev/null
++++ b/src/script/bilibili/cover/crop.ts
+@@ -0,0 +1,60 @@
++import decode from 'jpeg-js/lib/decoder.js';
++import { zlibSync } from 'fflate';
++
++const crcTable = Uint32Array.from({ length: 256 }, (_, value) => {
++    for (let i = 0; i < 8; i++) value = (value >>> 1) ^ (value & 1 ? 0xedb88320 : 0);
++    return value;
++});
++
++function pngChunk(name: string, data: Uint8Array): Uint8Array {
++    const bytes = new Uint8Array(data.length + 12);
++    const view = new DataView(bytes.buffer);
++    view.setUint32(0, data.length);
++    for (let i = 0; i < 4; i++) bytes[4 + i] = name.charCodeAt(i);
++    bytes.set(data, 8);
++    let crc = 0xffffffff;
++    for (let i = 4; i < 8 + data.length; i++) crc = (crc >>> 8) ^ crcTable[(crc ^ bytes[i]) & 255];
++    view.setUint32(8 + data.length, (crc ^ 0xffffffff) >>> 0);
++    return bytes;
++}
++
++function encodePNG(width: number, height: number, scanlines: Uint8Array): Uint8Array {
++    const header = new Uint8Array(13);
++    const view = new DataView(header.buffer);
++    view.setUint32(0, width);
++    view.setUint32(4, height);
++    header.set([8, 2], 8);
++    const parts = [
++        Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10]),
++        pngChunk('IHDR', header), pngChunk('IDAT', zlibSync(scanlines, { level: 3 })), pngChunk('IEND', new Uint8Array()),
++    ];
++    const result = new Uint8Array(parts.reduce((size, part) => size + part.length, 0));
++    let offset = 0;
++    for (const part of parts) {
++        result.set(part, offset);
++        offset += part.length;
++    }
++    return result;
++}
++
++export function decodeSprite(bytes: Uint8Array, width: number, height: number) {
++    if (bytes.length > 262144 || bytes[0] !== 0xff || bytes[1] !== 0xd8) throw new Error('Invalid preview JPEG');
++    const image = decode(bytes, {
++        useTArray: true, formatAsRGBA: false, tolerantDecoding: false,
++        maxResolutionInMP: 1, maxMemoryUsageInMB: 12,
++    });
++    if (image.width !== width || image.height !== height) throw new Error('Unexpected preview dimensions');
++    return image;
++}
++
++export function cropTile(image: ReturnType<typeof decodeSprite>, index: number, columns: number, width: number, height: number) {
++    const x = index % columns * width;
++    const y = Math.floor(index / columns) * height;
++    const scanline = width * 3 + 1;
++    const bytes = new Uint8Array(scanline * height);
++    for (let row = 0; row < height; row++) {
++        const start = ((y + row) * image.width + x) * 3;
++        bytes.set(image.data.subarray(start, start + width * 3), row * scanline + 1);
++    }
++    return encodePNG(width, height, bytes);
++}
+diff --git a/src/script/bilibili/cover/egern/main.ts b/src/script/bilibili/cover/egern/main.ts
+new file mode 100644
+index 0000000..0d0b742
+--- /dev/null
++++ b/src/script/bilibili/cover/egern/main.ts
+@@ -0,0 +1,18 @@
++import type { NativeContext } from '../../egern/context';
++import { chapterCover } from '../service';
++
++export default async function (ctx: NativeContext) {
++    const response = await chapterCover(ctx.request.url, {
++        read: key => ctx.storage.get(key),
++        write: (key, value) => { ctx.storage.set(key, value); return true; },
++        fetch: async (url, binary, timeout) => {
++            const reply = await ctx.http.get(url, {
++                timeout: Math.ceil(timeout * 1000), credentials: 'omit', redirect: 'manual',
++                headers: { Referer: 'https://www.bilibili.com/' },
++            });
++            if (reply.status !== 200) throw new Error('Preview fetch failed');
++            return binary ? new Uint8Array(await reply.arrayBuffer()) : reply.text();
++        },
++    });
++    return ctx.respond(response);
++}
+diff --git a/src/script/bilibili/cover/jpeg-js.d.ts b/src/script/bilibili/cover/jpeg-js.d.ts
+new file mode 100644
+index 0000000..818ed73
+--- /dev/null
++++ b/src/script/bilibili/cover/jpeg-js.d.ts
+@@ -0,0 +1,5 @@
++declare module 'jpeg-js/lib/decoder.js' {
++    import type { decode } from 'jpeg-js';
++    const decoder: typeof decode;
++    export default decoder;
++}
+diff --git a/src/script/bilibili/cover/link.ts b/src/script/bilibili/cover/link.ts
+new file mode 100644
+index 0000000..d497ae3
+--- /dev/null
++++ b/src/script/bilibili/cover/link.ts
+@@ -0,0 +1,28 @@
++import type { VideoPoint } from '@proto/bilibili/app/viewunite/v1/view';
++
++export interface VideoID {
++    bvid: string;
++    cid: string;
++}
++
++const coverRoot = 'https://app.bilibili.com/__bilibili_union/chapter/v1';
++const batchSize = 8;
++
++export function addChapterCoverLinks(points: VideoPoint[], video: VideoID): VideoPoint[] {
++    const uncovered = points.filter(point => !point.cover && /^\d{1,7}$/.test(point.from));
++    for (let i = 0; i < uncovered.length; i += batchSize) {
++        const group = uncovered.slice(i, i + batchSize);
++        const times = group.map(point => point.from).join('-');
++        for (const point of group) {
++            point.cover = coverRoot + '/' + video.bvid + '/' + video.cid + '/' + point.from + '/' + times + '.png';
++        }
++    }
++    return points;
++}
++
++export function parseChapterCoverURL(url: string) {
++    const match = /^https:\/\/app\.bilibili\.com\/__bilibili_union\/chapter\/v1\/(BV[A-Za-z0-9]{10})\/([1-9]\d{0,18})\/(\d{1,7})\/(\d{1,7}(?:-\d{1,7}){0,7})\.png$/.exec(url);
++    if (!match) return;
++    const [, bvid, cid, timestamp, times] = match;
++    return { video: { bvid, cid }, second: Number(timestamp), batch: [...new Set([Number(timestamp), ...times.split('-').map(Number)])] };
++}
+diff --git a/src/script/bilibili/cover/main.ts b/src/script/bilibili/cover/main.ts
+new file mode 100644
+index 0000000..21d4a52
+--- /dev/null
++++ b/src/script/bilibili/cover/main.ts
+@@ -0,0 +1,19 @@
++import { chapterCover } from './service';
++
++const loon = typeof $loon !== 'undefined';
++
++void chapterCover($request.url, {
++    read: key => $persistentStore.read(key),
++    write: (key, value) => $persistentStore.write(value, key),
++    fetch: (url, binary, timeout) => new Promise((resolve, reject) => {
++        const options = {
++            url, timeout: loon ? Math.ceil(timeout * 1000) : timeout,
++            headers: { Referer: 'https://www.bilibili.com/' }, 'binary-mode': binary,
++            'auto-cookie': false, 'auto-redirect': false, insecure: false,
++        };
++        $httpClient.get(options, (error, response, body) => {
++            if (error || response?.status !== 200) reject(error ?? new Error('Preview fetch failed'));
++            else resolve(body);
++        });
++    }),
++}).then(response => $done({ response }));
+diff --git a/src/script/bilibili/cover/service.ts b/src/script/bilibili/cover/service.ts
+new file mode 100644
+index 0000000..db6c6bc
+--- /dev/null
++++ b/src/script/bilibili/cover/service.ts
+@@ -0,0 +1,115 @@
++import { base64decode, base64encode } from '@protobuf-ts/runtime';
++import { coverTTL, failedTTL, readCovers, saveCovers, CoverEntry, Store } from './cache';
++import { cropTile, decodeSprite } from './crop';
++import { nearestFrame, parseStoryboard, storyboardURL, Storyboard } from './storyboard';
++import { parseChapterCoverURL } from './link';
++
++export interface CoverIO extends Store {
++    fetch(url: string, binary: boolean, timeout: number): Promise<string | Uint8Array>;
++}
++
++type CoverResponse = { status: number; headers: Record<string, string>; body?: Uint8Array };
++type CoverRequest = NonNullable<ReturnType<typeof parseChapterCoverURL>>;
++
++const previewKey = 'BilibiliUnion.chapter-preview.v1';
++const leaseKey = 'BilibiliUnion.chapter-crop-lease.v1';
++const placeholder: CoverResponse = { status: 404, headers: { 'cache-control': 'no-store' } };
++
++function respond(entry: CoverEntry): CoverResponse {
++    if (!entry.png) return placeholder;
++    const maxAge = Math.max(0, Math.floor((entry.expires - Date.now()) / 1000));
++    return {
++        status: 200,
++        headers: { 'content-type': 'image/png', 'cache-control': 'private, max-age=' + maxAge },
++        body: base64decode(entry.png),
++    };
++}
++
++async function readStoryboard(io: CoverIO, picture: CoverRequest, videoKey: string, timeout: () => number) {
++    const raw = io.read(previewKey);
++    const cached = raw && raw.length < 90000 ? JSON.parse(raw) as { key: string; expires: number; data: Storyboard } : undefined;
++    if (cached && cached.key === videoKey && cached.expires > Date.now()) return cached.data;
++    const body = await io.fetch(storyboardURL(picture.video), false, timeout());
++    if (typeof body !== 'string') throw new Error('Missing preview metadata');
++    const data = parseStoryboard(body);
++    io.write(previewKey, JSON.stringify({ key: videoKey, expires: Date.now() + 600000, data }));
++    return data;
++}
++
++export async function chapterCover(url: string, io: CoverIO): Promise<CoverResponse> {
++    const picture = parseChapterCoverURL(url);
++    if (!picture) return placeholder;
++    const { bvid, cid } = picture.video;
++    const videoKey = bvid + ':' + cid;
++    const cacheKey = (second: number) => videoKey + ':' + second;
++    const find = () => readCovers(io).find(entry => entry.key === cacheKey(picture.second));
++
++    const start = Date.now();
++    const deadline = start + 2600;
++    const timeout = () => {
++        const left = deadline - Date.now();
++        if (left < 100) throw new Error('Chapter image deadline reached');
++        return Math.min(1, left / 1000);
++    };
++    const lease = (deadline + 500) + ':' + Math.random().toString(36).slice(2);
++    let candidates = picture.batch;
++    try {
++        const cached = find();
++        if (cached) return respond(cached);
++        for (;;) {
++            if (Date.now() > deadline - 120) return placeholder;
++            const owner = io.read(leaseKey);
++            if (!owner || !(Number(owner.split(':', 1)[0]) > Date.now())) {
++                if (!io.write(leaseKey, lease)) return placeholder;
++                if (io.read(leaseKey) === lease) break;
++            }
++            if (typeof setTimeout !== 'function') return placeholder;
++            await new Promise(resolve => setTimeout(resolve, 100));
++        }
++        const batched = find();
++        if (batched) return respond(batched);
++
++        const grid = await readStoryboard(io, picture, videoKey, timeout);
++        const { columns, rows, width, height } = grid;
++        const tiles = columns * rows;
++        const target = nearestFrame(grid.timestamps, picture.second);
++        const sheet = Math.floor(target / tiles);
++        const cachedKeys = new Set(readCovers(io).map(entry => entry.key));
++        const frames = picture.batch.map(second => ({ second, frame: nearestFrame(grid.timestamps, second) }))
++            .filter(({ second, frame }) => !cachedKeys.has(cacheKey(second)) && Math.floor(frame / tiles) === sheet);
++        candidates = frames.map(({ second }) => second);
++        const sprite = grid.images[sheet];
++        if (!sprite) throw new Error('Missing preview sprite');
++        const download = sprite + '@' + columns * width + 'w_' + rows * height + 'h_0c.jpg';
++        const bytes = await io.fetch(download, true, timeout());
++        if (!(bytes instanceof Uint8Array)) throw new Error('Missing preview JPEG');
++        const decoded = decodeSprite(bytes, columns * width, rows * height);
++        const updates: CoverEntry[] = [];
++        for (const { second, frame } of frames) {
++            const body = cropTile(decoded, frame % tiles, columns, width, height);
++            if (body.length > 20000) continue;
++            updates.push({ key: cacheKey(second), expires: Date.now() + coverTTL, png: base64encode(body) });
++        }
++        const result = updates.find(entry => entry.key === cacheKey(picture.second));
++        if (!result) updates.push({ key: cacheKey(picture.second), expires: Date.now() + failedTTL, png: null });
++        saveCovers(io, updates);
++        return result ? respond(result) : placeholder;
++    } catch {
++        try {
++            if (io.read(leaseKey) === lease) {
++                const existing = new Set(readCovers(io).map(entry => entry.key));
++                saveCovers(io, candidates.map(cacheKey).filter(key => !existing.has(key))
++                    .map(key => ({ key, expires: Date.now() + failedTTL, png: null })));
++            }
++        } catch {
++            // Storage is optional for preserving the placeholder.
++        }
++        return placeholder;
++    } finally {
++        try {
++            if (io.read(leaseKey) === lease) io.write(leaseKey, '');
++        } catch {
++            // The lease expires if the client cannot clear it.
++        }
++    }
++}
+diff --git a/src/script/bilibili/cover/storyboard.ts b/src/script/bilibili/cover/storyboard.ts
+new file mode 100644
+index 0000000..1d1e0af
+--- /dev/null
++++ b/src/script/bilibili/cover/storyboard.ts
+@@ -0,0 +1,51 @@
++import { VideoID } from './link';
++
++export interface Storyboard {
++    columns: number;
++    rows: number;
++    width: number;
++    height: number;
++    timestamps: number[];
++    images: string[];
++}
++
++export function storyboardURL({ bvid, cid }: VideoID): string {
++    return 'https://api.bilibili.com/x/player/videoshot?bvid=' + bvid + '&cid=' + cid + '&index=1';
++}
++
++function spriteURL(value: unknown): string {
++    if (typeof value !== 'string') return '';
++    const url = value.startsWith('//') ? 'https:' + value : value.replace(/^http:/, 'https:');
++    return /^https:\/\/(?:i[0-9]|bimp)\.hdslb\.com\/(?:bfs\/videoshot|videoshotpvhdboss)\/[\w.-]+\.jpe?g$/i.test(url) ? url : '';
++}
++
++export function parseStoryboard(body: string): Storyboard {
++    if (body.length > 65536) throw new Error('Oversized preview metadata');
++    const { code, data } = JSON.parse(body);
++    if (code !== 0 || !data) throw new Error('Preview unavailable');
++    const { img_x_len: columns, img_y_len: rows, img_x_size: frameWidth, img_y_size: frameHeight, index, image } = data;
++    if (![columns, rows, frameWidth, frameHeight].every(n => Number.isInteger(n) && n > 0) ||
++        columns > 20 || rows > 20 || frameWidth > 1920 || frameHeight > 1080 ||
++        !Array.isArray(index) || index[0] !== 0 || index.length < 2 || index.length > 4097 ||
++        !Array.isArray(image) || !image.length || image.length > 64) throw new Error('Invalid preview metadata');
++
++    const timestamps: number[] = index.slice(1, 1 + image.length * columns * rows);
++    if (timestamps.some((time, i) => !Number.isFinite(time) || time < (timestamps[i - 1] ?? 0))) {
++        throw new Error('Invalid preview times');
++    }
++    const width = Math.min(96, frameWidth, Math.floor(960 / columns), Math.floor(960 * frameWidth / (rows * frameHeight)));
++    const height = Math.max(1, Math.floor(width * frameHeight / frameWidth));
++    if (width < 16 || height < 12 || columns * width * rows * height > 1000000) throw new Error('Invalid preview grid');
++    return { columns, rows, width, height, timestamps, images: image.map(spriteURL) };
++}
++
++export function nearestFrame(times: number[], second: number): number {
++    let low = 0;
++    let high = times.length - 1;
++    while (low < high) {
++        const middle = (low + high) >>> 1;
++        if (times[middle] < second) low = middle + 1;
++        else high = middle;
++    }
++    return low > 0 && second - times[low - 1] <= times[low] - second ? low - 1 : low;
++}
 diff --git a/src/script/bilibili/egern/context.ts b/src/script/bilibili/egern/context.ts
 new file mode 100644
 index 0000000..25f7363
@@ -434,26 +844,28 @@ index 0000000..2366399
 +}
 diff --git a/src/script/bilibili/protobuf/airborne.ts b/src/script/bilibili/protobuf/airborne.ts
 new file mode 100644
-index 0000000..55a1213
+index 0000000..1a0f7b0
 --- /dev/null
 +++ b/src/script/bilibili/protobuf/airborne.ts
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,147 @@
 +import { VideoPoint, ViewProgressReq } from '@proto/bilibili/app/viewunite/v1/view';
 +import { Context } from '@core/context';
 +import { exit } from '@core/process';
 +import { toBvid } from '@/utils';
 +import { airborneEnabled, Argument, Middleware, State } from './middleware';
 +import { createMergedPoints, parseSegments } from './utils';
++import { addChapterCoverLinks, VideoID } from '../cover/link';
 +
 +type ScriptContext = Context<State, Argument>;
-+export type SegmentData = ReturnType<typeof parseSegments>;
-+type VideoID = { bvid: string; cid: string };
++type Segments = ReturnType<typeof parseSegments>;
++export type SegmentData = Segments & { video: VideoID };
 +type TimedValue<T> = { key: string; expires: number; value: T };
 +
 +const pendingKey = 'BilibiliUnion.airborne.pending';
 +const cacheKey = 'BilibiliUnion.airborne.segments';
 +const maxEntries = 32;
 +const stashHeader = 'x-bilibili-union-request';
++const segmentHosts = ['bsb.prts.cc', 'bsb.yqu.moe', 'bsb.9612306.xyz'];
 +
 +export function isStash(): boolean {
 +    return typeof $environment !== 'undefined' && 'stash-build' in $environment;
@@ -513,6 +925,37 @@ index 0000000..55a1213
 +    exit();
 +};
 +
++async function fetchSegments(ctx: ScriptContext, host: string, { bvid, cid }: VideoID): Promise<Segments | null | undefined> {
++    const url = new URL(`https://${host}/api/skipSegments`);
++    url.searchParams.set('videoID', bvid);
++    url.searchParams.set('cid', cid);
++    url.searchParams.set('category', 'sponsor');
++    const request = {
++        method: 'get', url: url.toString(), headers: {}, timeout: 1,
++        'auto-cookie': false, 'auto-redirect': false, insecure: false,
++    };
++    const { status, body } = await ctx.fetch(request);
++    if (status === 404) return null;
++    if (status !== 200 || typeof body !== 'string' || body.length > 65_536) return;
++
++    const data: unknown = JSON.parse(body);
++    if (!Array.isArray(data) || data.length > 256) return;
++    const items = data.filter(item => {
++        if (!item || String(item.cid) !== cid || item.category !== 'sponsor' || item.actionType !== 'skip') return false;
++        const { segment, videoDuration } = item;
++        return Number.isFinite(videoDuration) && videoDuration >= 1 && Array.isArray(segment) &&
++            segment.length === 2 && segment.every(Number.isFinite) &&
++            segment[0] >= 0 && segment[0] < segment[1] && Math.ceil(segment[1]) <= Math.floor(videoDuration);
++    });
++    if (!items.length) return null;
++    // Different clients can report fractional and whole-second durations for the same CID.
++    const durations = items.map(item => item.videoDuration);
++    const duration = Math.max(...durations);
++    if (duration - Math.min(...durations) > 1) return;
++    const parsed = parseSegments(JSON.stringify(items), true);
++    return parsed.segments.length ? { segments: parsed.segments, videoDuration: Math.floor(duration) } : null;
++}
++
 +export async function loadAirborneSegments(ctx: ScriptContext): Promise<SegmentData | null> {
 +    if (!airborneEnabled(ctx.argument.airborne)) return null;
 +    try {
@@ -523,36 +966,20 @@ index 0000000..55a1213
 +        if (!video) return null;
 +        const { bvid, cid } = video;
 +        const key = bvid + ':' + cid;
-+        const cached = readEntries<SegmentData | null>(ctx, cacheKey).find(entry => entry.key === key);
-+        if (cached) return cached.value;
++        const cached = readEntries<Segments | null>(ctx, cacheKey).find(entry => entry.key === key);
++        if (cached) return cached.value && { ...cached.value, video };
 +
-+        const url = new URL('https://bsb.prts.cc/api/skipSegments');
-+        url.searchParams.set('videoID', bvid);
-+        url.searchParams.set('cid', cid);
-+        url.searchParams.set('category', 'sponsor');
-+        const request = {
-+            method: 'get', url: url.toString(), headers: {}, timeout: 1,
-+            'auto-cookie': false, 'auto-redirect': false, insecure: false,
-+        };
-+        const { status, body } = await ctx.fetch(request);
-+        if (status !== 200 && status !== 404) return null;
-+        if (status === 200 && (typeof body !== 'string' || body.length > 65_536)) return null;
-+
-+        const data: unknown = status === 404 ? [] : JSON.parse(body);
-+        if (!Array.isArray(data) || data.length > 256) return null;
-+        const items = data.filter(item => {
-+            if (!item || String(item.cid) !== cid || item.category !== 'sponsor' || item.actionType !== 'skip') return false;
-+            const { segment, videoDuration } = item;
-+            return Number.isFinite(videoDuration) && videoDuration >= 1 && Array.isArray(segment) &&
-+                segment.length === 2 && segment.every(Number.isFinite) &&
-+                segment[0] >= 0 && segment[0] < segment[1] && Math.ceil(segment[1]) <= Math.floor(videoDuration);
-+        });
-+        const duration = items[0]?.videoDuration;
-+        if (items.some(item => Math.floor(item.videoDuration) !== Math.floor(duration))) return null;
-+        const parsed = parseSegments(JSON.stringify(items), true);
-+        const result = parsed.segments.length ? parsed : null;
-+        remember(ctx, cacheKey, key, result, result ? 600_000 : 60_000);
-+        return result;
++        // A fast empty response must not hide a usable result from another node.
++        const lookups = segmentHosts.map(host => fetchSegments(ctx, host, video).catch(() => undefined));
++        const result = await Promise.any(lookups.map(async lookup => {
++            const segments = await lookup;
++            if (segments) return segments;
++            throw new Error('No matching segments');
++        })).catch(() => null);
++        if (result || (await Promise.all(lookups)).includes(null)) {
++            remember(ctx, cacheKey, key, result, result ? 600_000 : 60_000);
++        }
++        return result && { ...result, video };
 +    } catch {
 +        return null;
 +    }
@@ -566,7 +993,7 @@ index 0000000..55a1213
 +    const last = points.at(-1);
 +    if (last && (Number(last.to) !== data.videoDuration || points.some((point, i) =>
 +        point.from !== (points[i - 1]?.to ?? '0') || Number(point.to) <= Number(point.from)))) return;
-+    return createMergedPoints(points, data.segments, data.videoDuration);
++    return addChapterCoverLinks(createMergedPoints(points, data.segments, data.videoDuration), data.video);
 +}
 diff --git a/src/script/bilibili/protobuf/handler.ts b/src/script/bilibili/protobuf/handler.ts
 index 8137b3b..837bbc9 100644

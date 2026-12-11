@@ -8,4 +8,6 @@
 
 Stash 保留评论响应清理。其公开脚本接口未提供回包时所需的 gRPC Trailers 转发，覆写不提供 Surge 的「优化评论区加载」请求重发开关。端口拦截由覆写规则提供。
 
+原生章节保留已有封面。新增章节在播放器请求封面时，才按章节起点裁出最接近的预览图。图片获取失败时显示原生占位图。封面缓存由模块脚本管理，参数和容量见[章节封面缓存](../Shared/README.md#章节封面缓存)。
+
 [共用脚本与致谢](../Shared/README.md) · [Stash 官方覆写规范](https://stash.wiki/en/configuration/override)

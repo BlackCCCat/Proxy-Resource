@@ -8,4 +8,6 @@
 
 Egern 保留评论响应清理。其公开脚本接口未提供回包时所需的 gRPC Trailers 转发，模块不提供 Surge 的「优化评论区加载」请求重发开关。端口拦截由模块规则提供。皮肤脚本可读取模块的 `env` 中与 BoxJs 同名的键，或读取 Egern 自己的脚本存储。
 
+原生章节保留已有封面。新增章节在播放器请求封面时，才按章节起点裁出最接近的预览图。图片获取失败时显示原生占位图。封面缓存由模块脚本管理，参数和容量见[章节封面缓存](../Shared/README.md#章节封面缓存)。
+
 [共用脚本与致谢](../Shared/README.md) · [Egern 官方脚本 API](https://egernapp.com/docs/javascript-api/)
