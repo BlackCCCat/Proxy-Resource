@@ -1,0 +1,192 @@
+name: 哔哩哔哩增强·融合版
+desc: 保留哔哩哔哩增强功能，加入标题、创作者、动态和搜索关键词屏蔽，支持空降章节手动跳转
+category: BiliBili
+arguments-version: 1
+arguments:
+  displayUpList:
+    type: select
+    title: 动态最常访问
+    default: auto
+    options:
+    - value: auto
+      label: 仅有直播时显示
+    - value: show
+      label: 始终显示
+    - value: hide
+      label: 始终隐藏
+  showCreatorHub:
+    type: switch
+    title: 创作中心
+    default: false
+  purifyComment:
+    type: switch
+    title: 过滤置顶评论广告
+    default: true
+  logLevel:
+    type: select
+    title: 日志等级
+    default: '4'
+    options:
+    - value: '4'
+      label: 错误
+    - value: '1'
+      label: 调试
+    - value: '2'
+      label: 信息
+    - value: '3'
+      label: 警告
+    - value: '5'
+      label: 关闭
+  titleKeywords:
+    type: input
+    title: 视频标题词
+    default: ''
+    description: 多个词用英文逗号、竖线或分号分隔
+  blockedUps:
+    type: input
+    title: 屏蔽创作者
+    default: ''
+    description: 多个词用英文逗号、竖线或分号分隔
+  dynamicKeywords:
+    type: input
+    title: 动态内容词
+    default: ''
+    description: 多个词用英文逗号、竖线或分号分隔
+  searchResultKeywords:
+    type: input
+    title: 搜索内容词
+    default: ''
+    description: 多个词用英文逗号、竖线或分号分隔
+  airborne:
+    type: switch
+    title: 空降助手
+    default: true
+rules:
+- DOMAIN,dns.google,REJECT,pre-matching
+- DOMAIN,api.biliapi.com,REJECT,pre-matching
+- DOMAIN,app.biliapi.com,REJECT,pre-matching
+- DOMAIN,api.biliapi.net,REJECT,pre-matching
+- DOMAIN,app.biliapi.net,REJECT,pre-matching
+- AND,((DOMAIN-SUFFIX,chat.bilibili.com), (OR,((DOMAIN-KEYWORD,stun), (DOMAIN-KEYWORD,tracker), (DOMAIN-KEYWORD,p2p)))),REJECT,pre-matching
+- DST-PORT,4480,REJECT-NO-DROP,pre-matching
+- DST-PORT,4483,REJECT-NO-DROP,pre-matching
+- DST-PORT,9102,REJECT-NO-DROP,pre-matching
+http:
+  mitm:
+  - grpc.biliapi.net
+  - app.bilibili.com
+  - api.bilibili.com
+  - api.live.bilibili.com
+  - www.bilibili.com
+  - line3-h5-mobile-api.biligame.com
+  mock:
+  - match: ^https://app\.bilibili\.com/x/v2/splash/list\?
+    text: '{"code":0,"message":"OK","ttl":1,"data":{"max_time":0,"min_interval":31536000,"pull_interval":31536000,"keep_ids":[],"show":[],"list":[{}],"splash_request_id":""}}'
+    status-code: 200
+    headers:
+      content-type: application/json
+  - match: ^https://ap[ip]\.bilibili\.com/x/(?:resource/(?:top/activity|patch/tab(?:/v2)?)|v2/search/square|vip/ads/materials)\?
+    text: '{"code":-404,"message":"-404","ttl":1,"data":null}'
+    status-code: 200
+    headers:
+      content-type: application/json
+  - match: ^https://api\.bilibili\.com/pgc/activity/deliver/material/receive\?
+    text: '{"code":0,"data":{"closeType":"close_win","container":[],"showTime":""},"message":"success"}'
+    status-code: 200
+    headers:
+      content-type: application/json
+  - match: ^https://api\.live\.bilibili\.com/xlive/e-commerce-interface/v1/ecommerce-user/get_shopping_info\?
+    text: '{}'
+    status-code: 200
+    headers:
+      content-type: application/json
+  - match: ^https://line3-h5-mobile-api\.biligame\.com/game/live/large_card_material\?
+    text: '{"code":0,"message":"success"}'
+    status-code: 200
+    headers:
+      content-type: application/json
+  - match: ^https://grpc\.biliapi\.net/bilibili\.app\.interface\.v1\.Teenagers/ModeStatus$
+    base64: AAAAABMKEQgCEgl0ZWVuYWdlcnMgAioA
+    status-code: 200
+    headers:
+      content-type: application/grpc
+      grpc-status: '0'
+  - match: ^https://grpc\.biliapi\.net/bilibili\.app\.interface\.v1\.Search/DefaultWords$
+    base64: AAAAACEaHeaQnOe0ouinhumikeOAgeeVquWJp+aIlnVw5Li7KAE=
+    status-code: 200
+    headers:
+      content-type: application/grpc
+      grpc-status: '0'
+  - match: ^https://grpc\.biliapi\.net/bilibili\.app\.(?:view\.v1\.View/TFInfo|viewunite\.v1\.View/(?:PlayPause|ViewEndPage))$
+    base64: AAAAAAA=
+    status-code: 200
+    headers:
+      content-type: application/grpc
+      grpc-status: '0'
+  body-rewrite:
+  - ^http://[^?]+/resolve\?host=(?:ap[ip]\.bilibili\.com|grpc\.biliapi\.net|api\.live\.bilibili\.com) response-jq .dns[]? |= (.ips = [] | .ttl = 86400)
+  - ^https://api\.live\.bilibili\.com/xlive/open-interface/v2/tracker/conf\? response-jq .data.domains = ["wss://tracker.chat.bilibili.com"]
+  - ^https://api\.bilibili\.com/x/pd-proxy/tracker\? response-jq .data[][]? = "stun.chat.bilibili.com:3478"
+  - ^https://api\.bilibili\.com/pgc/view/v2/app/season\? response-jq del(.data.payment)
+  - ^https://api\.bilibili\.com/pgc/page/channel\? response-jq .data.modules |= map(select(.type != "TIP") | if .type == "BANNER" then .module_data.items |= map(select(.url | startswith("https://www.bilibili.com/blackboard/era/") | not)) else . end)
+  script:
+  - name: BilibiliUnion.airborne
+    match: ^https://(?:grpc\.biliapi\.net|app\.bilibili\.com)/bilibili\.app\.view(?:unite)?\.v1\.View/ViewProgress$
+    type: request
+    require-body: true
+    max-size: 1048576
+    engine: webkit
+    binary-mode: true
+    argument: '{"airborne":${args.airborne|json},"logLevel":${args.logLevel|json}}'
+  - name: BilibiliUnion.skin
+    match: ^https://app\.bilibili\.com/x/resource/show/skin\?
+    type: response
+    require-body: true
+    max-size: 1048576
+    engine: webkit
+  - name: BilibiliUnion.json
+    match: ^https://app\.bilibili\.com/x/(?:resource/show/tab/v2|v2/(?:splash/(?:show|event/list2)|feed/index(?:/story)?|account/(?:mine(?:/ipad)?|myinfo)))\?
+    type: response
+    require-body: true
+    max-size: 1048576
+    engine: webkit
+    argument: '{"showCreatorHub":${args.showCreatorHub|json},"titleKeywords":${args.titleKeywords|json},"blockedUps":${args.blockedUps|json}}'
+  - name: BilibiliUnion.live
+    match: ^https://api\.live\.bilibili\.com/xlive/(?:app-interface/v2/index/feed|app-room/v1/index/getInfoBy(?:Room|User))\?
+    type: response
+    require-body: true
+    max-size: 1048576
+    engine: webkit
+  - name: BilibiliUnion.webpage
+    match: ^https://www\.bilibili\.com/blackboard/era/[^?]+\.html\?
+    type: response
+    require-body: true
+    max-size: 1048576
+    engine: webkit
+  - name: BilibiliUnion.protobuf.response
+    match: ^https://(?:grpc\.biliapi\.net|app\.bilibili\.com)/bilibili\.(?:app\.(?:show\.v1\.Popular/Index|dynamic\.v2\.Dynamic/DynAll|view(?:unite)?\.v1\.View/(?:View|ViewProgress|RelatesFeed|AIRelateAsync)|playurl\.v1\.PlayURL/PlayView|playerunite\.v1\.Player/PlayViewUnite)|polymer\.app\.search\.v1\.Search/SearchAll|app\.interface\.v1\.Search/Suggest3|community\.service\.dm\.v1\.DM/DmView|main\.community\.reply\.v1\.Reply/MainList|pgc\.gateway\.player\.v2\.PlayURL/PlayView)$
+    type: response
+    require-body: true
+    max-size: 1048576
+    engine: webkit
+    binary-mode: true
+    argument: '{"displayUpList":${args.displayUpList|json},"purifyComment":${args.purifyComment|json},"logLevel":${args.logLevel|json},"titleKeywords":${args.titleKeywords|json},"blockedUps":${args.blockedUps|json},"dynamicKeywords":${args.dynamicKeywords|json},"searchResultKeywords":${args.searchResultKeywords|json},"airborne":${args.airborne|json},"preserveGrpcStatus":true}'
+script-providers:
+  BilibiliUnion.airborne:
+    url: https://raw.githubusercontent.com/BlackCCCat/Proxy-Resource/main/Shared/scripts/bilibili.protobuf.request.js
+    interval: 86400
+  BilibiliUnion.skin:
+    url: https://raw.githubusercontent.com/BlackCCCat/Proxy-Resource/main/Shared/scripts/bilibili.skin.js
+    interval: 86400
+  BilibiliUnion.json:
+    url: https://raw.githubusercontent.com/BlackCCCat/Proxy-Resource/main/Shared/scripts/bilibili.json.js
+    interval: 86400
+  BilibiliUnion.live:
+    url: https://raw.githubusercontent.com/BlackCCCat/Proxy-Resource/main/Shared/scripts/bilibili.json.js
+    interval: 86400
+  BilibiliUnion.webpage:
+    url: https://raw.githubusercontent.com/BlackCCCat/Proxy-Resource/main/Shared/scripts/webpage.bilibili.js
+    interval: 86400
+  BilibiliUnion.protobuf.response:
+    url: https://raw.githubusercontent.com/BlackCCCat/Proxy-Resource/main/Shared/scripts/bilibili.protobuf.response.js
+    interval: 86400

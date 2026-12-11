@@ -1,0 +1,58 @@
+#!name=哔哩哔哩增强·融合版
+#!desc=保留哔哩哔哩增强功能，加入标题、创作者、动态和搜索关键词屏蔽，支持空降章节手动跳转
+#!author=kokoryh；关键词移植自 ElyDemiurge/Loon-Plugins
+#!homepage=https://github.com/BlackCCCat/Proxy-Resource
+#!tag=Enhancement
+#!system=iOS,iPadOS
+#!loon_version=3.5.1(992)
+#!source=https://raw.githubusercontent.com/BlackCCCat/Proxy-Resource/main/Loon/plugins/BilibiliUnion.lpx
+
+[Argument]
+displayUpList = select,"auto","show","hide",tag=动态最常访问
+showCreatorHub = switch,false,tag=创作中心
+purifyComment = switch,true,tag=过滤置顶评论广告
+optimizeRequest = switch,true,tag=优化评论区加载
+airborne = switch,true,tag=空降助手,desc=在播放器进度条标记赞助片段
+logLevel = select,"4","1","2","3","5",tag=日志等级,desc=1 调试 · 2 信息 · 3 警告 · 4 错误 · 5 关闭
+titleKeywords = input,"",type=string,tag=视频标题词
+blockedUps = input,"",type=string,tag=屏蔽创作者
+dynamicKeywords = input,"",type=string,tag=动态内容词
+searchResultKeywords = input,"",type=string,tag=搜索内容词
+
+[Rule]
+DOMAIN,dns.google,REJECT
+DOMAIN,api.biliapi.com,REJECT
+DOMAIN,app.biliapi.com,REJECT
+DOMAIN,api.biliapi.net,REJECT
+DOMAIN,app.biliapi.net,REJECT
+AND,((DOMAIN-SUFFIX,chat.bilibili.com), (OR,((DOMAIN-KEYWORD,stun), (DOMAIN-KEYWORD,tracker), (DOMAIN-KEYWORD,p2p)))),REJECT
+DEST-PORT,4480,REJECT-NO-DROP
+DEST-PORT,4483,REJECT-NO-DROP
+DEST-PORT,9102,REJECT-NO-DROP
+
+[Rewrite]
+response if ${url} ~= /^https:\/\/app\.bilibili\.com\/x\/v2\/splash\/list\?/ then response.body.mock("json", `{"code":0,"message":"OK","ttl":1,"data":{"max_time":0,"min_interval":31536000,"pull_interval":31536000,"keep_ids":[],"show":[],"list":[{}],"splash_request_id":""}}`, 200)
+response if ${url} ~= /^https:\/\/ap[ip]\.bilibili\.com\/x\/(?:resource\/(?:top\/activity|patch\/tab(?:\/v2)?)|v2\/search\/square|vip\/ads\/materials)\?/ then response.body.mock("json", `{"code":-404,"message":"-404","ttl":1,"data":null}`, 200)
+response if ${url} ~= /^https:\/\/api\.bilibili\.com\/pgc\/activity\/deliver\/material\/receive\?/ then response.body.mock("json", `{"code":0,"data":{"closeType":"close_win","container":[],"showTime":""},"message":"success"}`, 200)
+response if ${url} ~= /^https:\/\/api\.live\.bilibili\.com\/xlive\/e-commerce-interface\/v1\/ecommerce-user\/get_shopping_info\?/ then response.body.mock("json", `{}`, 200)
+response if ${url} ~= /^https:\/\/line3-h5-mobile-api\.biligame\.com\/game\/live\/large_card_material\?/ then response.body.mock("json", `{"code":0,"message":"success"}`, 200)
+response if ${url} ~= /^https:\/\/grpc\.biliapi\.net\/bilibili\.app\.interface\.v1\.Teenagers\/ModeStatus$/ then response.body.mock("text", "AAAAABMKEQgCEgl0ZWVuYWdlcnMgAioA", 200, true) | response.header.set("Content-Type", "application/grpc") | response.header.set("grpc-status", "0")
+response if ${url} ~= /^https:\/\/grpc\.biliapi\.net\/bilibili\.app\.interface\.v1\.Search\/DefaultWords$/ then response.body.mock("text", "AAAAACEaHeaQnOe0ouinhumikeOAgeeVquWJp+aIlnVw5Li7KAE=", 200, true) | response.header.set("Content-Type", "application/grpc") | response.header.set("grpc-status", "0")
+response if ${url} ~= /^https:\/\/grpc\.biliapi\.net\/bilibili\.app\.(?:view\.v1\.View\/TFInfo|viewunite\.v1\.View\/(?:PlayPause|ViewEndPage))$/ then response.body.mock("text", "AAAAAAA=", 200, true) | response.header.set("Content-Type", "application/grpc") | response.header.set("grpc-status", "0")
+response if ${url} ~= /^http:\/\/[^?]+\/resolve\?host=(?:ap[ip]\.bilibili\.com|grpc\.biliapi\.net|api\.live\.bilibili\.com)/ then response.json.jq(`.dns[]? |= (.ips = [] | .ttl = 86400)`)
+response if ${url} ~= /^https:\/\/api\.live\.bilibili\.com\/xlive\/open-interface\/v2\/tracker\/conf\?/ then response.json.jq(`.data.domains = ["wss://tracker.chat.bilibili.com"]`)
+response if ${url} ~= /^https:\/\/api\.bilibili\.com\/x\/pd-proxy\/tracker\?/ then response.json.jq(`.data[][]? = "stun.chat.bilibili.com:3478"`)
+response if ${url} ~= /^https:\/\/api\.bilibili\.com\/pgc\/view\/v2\/app\/season\?/ then response.json.jq(`del(.data.payment)`)
+response if ${url} ~= /^https:\/\/api\.bilibili\.com\/pgc\/page\/channel\?/ then response.json.jq(`.data.modules |= map(select(.type != "TIP") | if .type == "BANNER" then .module_data.items |= map(select(.url | startswith("https://www.bilibili.com/blackboard/era/") | not)) else . end)`)
+
+[Script]
+request if ${url} ~= /^https:\/\/(?:grpc\.biliapi\.net|app\.bilibili\.com)\/bilibili\.(?:app\.viewunite\.v1\.View\/View|main\.community\.reply\.v1\.Reply\/MainList)$/ then script("https://raw.githubusercontent.com/BlackCCCat/Proxy-Resource/main/Shared/scripts/bilibili.protobuf.request.js", {${purifyComment}, ${logLevel}}) with tag="bilibili.protobuf.request", requires_body=true, binary_body_mode=true, enable=${optimizeRequest}, timeout=10
+request if ${url} ~= /^https:\/\/(?:grpc\.biliapi\.net|app\.bilibili\.com)\/bilibili\.app\.view(?:unite)?\.v1\.View\/ViewProgress$/ then script("https://raw.githubusercontent.com/BlackCCCat/Proxy-Resource/main/Shared/scripts/bilibili.protobuf.request.js", {${airborne}, ${logLevel}}) with tag="bilibili.airborne", requires_body=true, binary_body_mode=true, enable=${airborne}, timeout=4
+response if ${url} ~= /^https:\/\/app\.bilibili\.com\/x\/resource\/show\/skin\?/ then script("https://raw.githubusercontent.com/BlackCCCat/Proxy-Resource/main/Shared/scripts/bilibili.skin.js") with tag="bilibili.skin", requires_body=true
+response if ${url} ~= /^https:\/\/app\.bilibili\.com\/x\/(?:resource\/show\/tab\/v2|v2\/(?:splash\/(?:show|event\/list2)|feed\/index(?:\/story)?|account\/(?:mine(?:\/ipad)?|myinfo)))\?/ then script("https://raw.githubusercontent.com/BlackCCCat/Proxy-Resource/main/Shared/scripts/bilibili.json.js", {${showCreatorHub}, ${titleKeywords}, ${blockedUps}}) with tag="bilibili.json", requires_body=true
+response if ${url} ~= /^https:\/\/api\.live\.bilibili\.com\/xlive\/(?:app-interface\/v2\/index\/feed|app-room\/v1\/index\/getInfoBy(?:Room|User))\?/ then script("https://raw.githubusercontent.com/BlackCCCat/Proxy-Resource/main/Shared/scripts/bilibili.json.js") with tag="bilibili.live", requires_body=true
+response if ${url} ~= /^https:\/\/www\.bilibili\.com\/blackboard\/era\/[^?]+\.html\?/ then script("https://raw.githubusercontent.com/BlackCCCat/Proxy-Resource/main/Shared/scripts/webpage.bilibili.js") with tag="bilibili.webpage", requires_body=true
+response if ${url} ~= /^https:\/\/(?:grpc\.biliapi\.net|app\.bilibili\.com)\/bilibili\.(?:app\.(?:show\.v1\.Popular\/Index|dynamic\.v2\.Dynamic\/DynAll|view(?:unite)?\.v1\.View\/(?:View|ViewProgress|RelatesFeed|AIRelateAsync)|playurl\.v1\.PlayURL\/PlayView|playerunite\.v1\.Player\/PlayViewUnite)|polymer\.app\.search\.v1\.Search\/SearchAll|app\.interface\.v1\.Search\/Suggest3|community\.service\.dm\.v1\.DM\/DmView|main\.community\.reply\.v1\.Reply\/MainList|pgc\.gateway\.player\.v2\.PlayURL\/PlayView)$/ then script("https://raw.githubusercontent.com/BlackCCCat/Proxy-Resource/main/Shared/scripts/bilibili.protobuf.response.js", {${displayUpList}, ${purifyComment}, ${logLevel}, ${titleKeywords}, ${blockedUps}, ${dynamicKeywords}, ${searchResultKeywords}, ${airborne}}) with tag="bilibili.protobuf.response", requires_body=true, binary_body_mode=true
+
+[MitM]
+hostname = grpc.biliapi.net, app.bilibili.com, api.bilibili.com, api.live.bilibili.com, www.bilibili.com, line3-h5-mobile-api.biligame.com

@@ -2,7 +2,7 @@
 
 ## 哔哩哔哩增强·关键词融合
 
-[模块文件](modules/BilibiliUnion.sgmodule) · [配套脚本](scripts/) · [源码补丁](sources/sparkle-keyword.patch)
+[模块文件](modules/BilibiliUnion.sgmodule) · [共用脚本](../Shared/scripts/) · [源码补丁](../Shared/sources/sparkle-bilibili.patch)
 
 本模块面向 Surge iOS 上的哔哩哔哩 App。在 [Sparkle 的哔哩哔哩增强模块](https://github.com/kokoryh/Sparkle/blob/master/release/surge/module/bilibili.sgmodule)原有规则、广告清理、界面调整、播放优化和皮肤处理基础上，合入 [ElyDemiurge 的 Loon 插件](https://github.com/ElyDemiurge/Loon-Plugins/tree/main/bilibili)的本地关键词匹配逻辑。相同响应只运行一条合并后的脚本，避免两套响应脚本互相覆盖。
 
@@ -36,16 +36,16 @@ Loon 的视频 Tag 深度过滤需要额外查询 Tag，可能在响应阶段增
 
 [安装哔哩哔哩增强·关键词融合模块](https://raw.githubusercontent.com/BlackCCCat/Proxy-Resource/main/Surge/modules/BilibiliUnion.sgmodule)
 
-模块直接引用本仓库 `Surge/scripts/` 中的脚本，无需另外添加脚本。启用前请确认 Surge 的 HTTPS 解密与证书信任已配置。不要同时启用 Sparkle 原模块；BiliUniverse ADBlock 和 Global 也有重叠接口，需避免重复脚本规则。详细的 Surge 模块行为见[官方文档](https://manual.nssurge.com/profile/module.html)。
+模块直接引用本仓库 `Shared/scripts/` 中的脚本。已安装的用户请刷新整个模块，以更新脚本引用。启用前请确认 Surge 的 HTTPS 解密与证书信任已配置。不要同时启用 Sparkle 原模块；BiliUniverse ADBlock 和 Global 也有重叠接口，需避免重复脚本规则。详细的 Surge 模块行为见[官方文档](https://manual.nssurge.com/profile/module.html)。
 
 ### 注意事项
 由于Surge多个模块非常容易冲突，导致Surge自动重启且模块无法正常生效，因此才做了合并版，建议关闭其他哔哩哔哩模块（BiliUniverse已测试不冲突可正常使用），并把该脚本置于模块生效列表的最底部
 
 ### 上游与致谢
 
-- [kokoryh/Sparkle](https://github.com/kokoryh/Sparkle)：原 Surge 模块、广告和播放相关脚本。基线提交 `d513a2eeab382c640ccd5d6ecd76e07c4828b1ed`；保留 [GPL-3.0 许可证](LICENSE.Sparkle)及可重建的[源码补丁](sources/sparkle-keyword.patch)。
+- [kokoryh/Sparkle](https://github.com/kokoryh/Sparkle)：原 Surge 模块、广告和播放相关脚本。基线提交 `d513a2eeab382c640ccd5d6ecd76e07c4828b1ed`；保留 [GPL-3.0 许可证](../Shared/LICENSE.Sparkle)及可重建的[源码补丁](../Shared/sources/sparkle-bilibili.patch)。
 - [ElyDemiurge/Loon-Plugins](https://github.com/ElyDemiurge/Loon-Plugins/tree/main/bilibili)：关键词匹配设计和页面处理依据。基线提交 `86c086e229a129c3c4a5ad0f35d544dd9ad94d40`。
 - [kokoryh/Script](https://github.com/kokoryh/Script/blob/master/js/bili-suit-diy.js)：皮肤脚本的 BoxJs 参数约定与功能来源；仓库中的脚本为按该约定编写的兼容实现，处理空编号时不会调用无效的 `trim()`。
 - 空降章节的众包片段由 [BiliFlashDrop](https://github.com/HSSkyBoy/BiliFlashDrop) 和 [BilibiliSponsorBlock 服务端](https://github.com/BilibiliSponsorBlock/server) 提供。
 
-构建时在 Sparkle 对应提交应用补丁，执行 `npm install`、`npm run generate`、`npm run build`，将生成的 `bilibili.json.js`、`bilibili.protobuf.request.js` 和 `bilibili.protobuf.response.js` 放入 `scripts/`。当前脚本已通过语法检查、TypeScript 检查与模拟输入检查；模块参数渲染后的配置通过 Surge CLI 检查。尚未在 iOS 真机验证。
+构建和本地测试见[共用脚本说明](../Shared/README.md)。空降章节的显示和手动跳转尚未在 iOS 真机验证。

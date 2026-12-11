@@ -1,3 +1,304 @@
+diff --git a/build.ts b/build.ts
+index 79e9c30..5db8ac1 100644
+--- a/build.ts
++++ b/build.ts
+@@ -47,7 +47,7 @@ async function buildEntry(entryPath: string) {
+         write: false,
+     });
+     let builtContent = result.outputFiles?.[0]?.text || '';
+-    if (relativePath.includes('webpage')) {
++    if (relativePath.includes('webpage') || relativePath === path.join('bilibili', 'egern', 'main.ts')) {
+         builtContent = await renderTemplate(path.dirname(entryPath), builtContent);
+     }
+     const builtContentHash = hashContent(builtContent);
+diff --git a/src/core/application.ts b/src/core/application.ts
+index 68f834b..61d68e3 100644
+--- a/src/core/application.ts
++++ b/src/core/application.ts
+@@ -10,9 +10,8 @@ export class Application {
+         return this;
+     }
+ 
+-    run(): void {
+-        const ctx = Context.createInstance();
+-        compose(this.middleware)(ctx)
++    run(ctx = Context.createInstance()): Promise<void> {
++        return compose(this.middleware)(ctx)
+             .catch(err => ctx.onerror(err))
+             .finally(() => ctx.end());
+     }
+diff --git a/src/core/context.ts b/src/core/context.ts
+index e5514c2..23af2ec 100644
+--- a/src/core/context.ts
++++ b/src/core/context.ts
+@@ -14,7 +14,7 @@ import {
+     DefaultArgument,
+     DefaultState,
+ } from '@/types/context';
+-import { toArrayBuffer, toUint8Array, isUint8Array } from '@/utils';
++import { toArrayBuffer, toUint8Array, isUint8Array, ungzip, getDevice } from '@/utils';
+ import { Logger } from './logger';
+ import { AbortError, ExitError } from './process';
+ 
+@@ -45,9 +45,12 @@ export abstract class Context<StateT = DefaultState, ArgumentT = DefaultArgument
+         return this.request.method;
+     }
+ 
+-    constructor() {
+-        this.request = this.createRequest(typeof $request !== 'undefined' ? $request : null);
+-        this.response = this.createResponse(typeof $response !== 'undefined' ? $response : null);
++    constructor(
++        request = typeof $request !== 'undefined' ? $request : null,
++        response = typeof $response !== 'undefined' ? $response : null,
++    ) {
++        this.request = this.createRequest(request);
++        this.response = this.createResponse(response);
+     }
+ 
+     abstract createRequest(request: typeof $request | null): HttpRequest;
+@@ -68,6 +71,14 @@ export abstract class Context<StateT = DefaultState, ArgumentT = DefaultArgument
+ 
+     abstract abort(): void;
+ 
++    ungzip(bytes: Uint8Array): Uint8Array | Promise<Uint8Array | null> {
++        return ungzip(bytes);
++    }
++
++    getDevice(): string {
++        return getDevice();
++    }
++
+     getJSON(key: string): object | null {
+         const val = this.getVal(key);
+         return val ? JSON.parse(val) : null;
+diff --git a/src/core/middleware.ts b/src/core/middleware.ts
+index 138c310..cbd0c10 100644
+--- a/src/core/middleware.ts
++++ b/src/core/middleware.ts
+@@ -1,7 +1,7 @@
+-import { ungzip } from '@/utils';
+ import { DefaultState, DefaultArgument } from '@/types/context';
+ import { Context } from './context';
+ import { Logger } from './logger';
++import { exit } from './process';
+ 
+ export type Next = () => Promise<void>;
+ 
+@@ -42,7 +42,23 @@ export const transformJsonResponse: Middleware = async (ctx, next) => {
+ 
+ export const transformGrpcResponse: Middleware = async (ctx, next) => {
+     let body = ctx.response.bodyBytes;
+-    ctx.response.bodyBytes = body[0] ? ungzip(body.subarray(5)) : body.subarray(5);
++    if (!body || body.length < 5 || body.length > 1048576 || body[0] > 1 ||
++        new DataView(body.buffer, body.byteOffset, body.byteLength).getUint32(1) !== body.length - 5) {
++        exit();
++    }
++    if (body[0]) {
++        // Check the gzip size trailer before allocating the uncompressed frame.
++        if (body.length < 23 || new DataView(body.buffer, body.byteOffset, body.byteLength)
++            .getUint32(body.length - 4, true) > 1048576) exit();
++    }
++    let payload: Uint8Array | null;
++    try {
++        payload = body[0] ? await ctx.ungzip(body.subarray(5)) : body.subarray(5);
++    } catch {
++        exit();
++    }
++    if (!payload || payload.length > 1048576) exit();
++    ctx.response.bodyBytes = payload;
+     await next();
+     body = ctx.response.bodyBytes;
+     const length = body.length;
+diff --git a/src/script/bilibili/egern/context.ts b/src/script/bilibili/egern/context.ts
+new file mode 100644
+index 0000000..25f7363
+--- /dev/null
++++ b/src/script/bilibili/egern/context.ts
+@@ -0,0 +1,86 @@
++import { SurgeContext } from '@core/context';
++import { FetchRequest, FetchResponse, HttpResponseDone } from '@/types/context';
++
++export interface NativeRequest {
++    url: string;
++    method: string;
++    headers: Headers;
++    body: ReadableStream | null;
++    arrayBuffer(): Promise<ArrayBuffer>;
++}
++
++export interface NativeResponse {
++    status: number;
++    headers: Headers;
++    text(): Promise<string>;
++    arrayBuffer(): Promise<ArrayBuffer>;
++}
++
++export interface NativeContext {
++    env: Record<string, string | undefined>;
++    request: NativeRequest;
++    response?: NativeResponse;
++    http: { get(url: string, options: object): Promise<NativeResponse> };
++    storage: { get(key: string): string | null; set(key: string, value: string): void };
++    compress: { gunzip(body: Uint8Array): Promise<Uint8Array | null> };
++    notify(options: { title: string; body: string }): void;
++    respond(response: HttpResponseDone): unknown;
++}
++
++export class EgernContext extends SurgeContext {
++    result?: { body: string | Uint8Array };
++
++    constructor(
++        private readonly native: NativeContext,
++        requestBody: Uint8Array | undefined,
++        responseBody: string | Uint8Array,
++    ) {
++        const request = native.request;
++        const response = native.response!;
++        super({
++            url: request.url, method: request.method, body: requestBody,
++            headers: { 'user-agent': request.headers.get('user-agent') ?? '' },
++        }, {
++            status: response.status, body: responseBody,
++            headers: { 'bili-status-code': response.headers.get('bili-status-code') ?? '' },
++        });
++    }
++
++    override setupArgument(defaults: object): void {
++        Object.assign(this.argument, defaults, this.native.env, { preserveGrpcStatus: true });
++        for (const name of ['showCreatorHub', 'purifyComment']) {
++            const value = this.native.env[name];
++            if (value !== undefined) this.argument[name] = value === '1' || value === 'true';
++        }
++    }
++
++    override getVal(key: string): string | null {
++        return this.native.storage.get(key);
++    }
++
++    override setVal(key: string, value: string): void {
++        this.native.storage.set(key, value);
++    }
++
++    override ungzip(body: Uint8Array): Promise<Uint8Array | null> {
++        return this.native.compress.gunzip(body);
++    }
++
++    override getDevice(): string {
++        return /iPad/i.test(this.request.headers['user-agent']) ? 'iPad' : '';
++    }
++
++    override async fetch(request: FetchRequest): Promise<FetchResponse> {
++        const response = await this.native.http.get(request.url, {
++            timeout: (request.timeout ?? 5) * 1000, credentials: 'omit', redirect: 'manual',
++        });
++        return this.createResponse({ status: response.status, headers: {}, body: await response.text() }) as unknown as FetchResponse;
++    }
++
++    override done(result: HttpResponseDone): void {
++        if (result.body !== undefined) this.result = { body: result.body };
++    }
++
++    override exit(): void {}
++    override abort(): void {}
++}
+diff --git a/src/script/bilibili/egern/encoding.ts b/src/script/bilibili/egern/encoding.ts
+new file mode 100644
+index 0000000..6ebe939
+--- /dev/null
++++ b/src/script/bilibili/egern/encoding.ts
+@@ -0,0 +1,26 @@
++import { strFromU8, strToU8 } from 'fflate';
++
++export function ensureTextCodecs(): void {
++    if (typeof TextEncoder === 'undefined') {
++        Object.defineProperty(globalThis, 'TextEncoder', { configurable: true, value: class {
++            encode(input = '') { return strToU8(input); }
++        } });
++    }
++    if (typeof TextDecoder === 'undefined') {
++        Object.defineProperty(globalThis, 'TextDecoder', { configurable: true, value: class {
++            constructor(_label?: string, private readonly options?: TextDecoderOptions) {}
++            decode(bytes = new Uint8Array()) {
++                return strFromU8(bytes, true)
++                    .replace(/[\xc2-\xdf][\x80-\xbf]|[\xe0-\xef][\x80-\xbf]{2}|[\xf0-\xf4][\x80-\xbf]{3}|[\x80-\xff]/g, sequence => {
++                        try {
++                            return decodeURIComponent(Array.from(sequence, byte => '%' + byte.charCodeAt(0).toString(16)).join(''));
++                        } catch (error) {
++                            if (this.options?.fatal) throw error;
++                            return '\uFFFD';
++                        }
++                    })
++                    .replace(this.options?.ignoreBOM ? /$^/ : /^\uFEFF/, '');
++            }
++        } });
++    }
++}
+diff --git a/src/script/bilibili/egern/main.ts b/src/script/bilibili/egern/main.ts
+new file mode 100644
+index 0000000..d635188
+--- /dev/null
++++ b/src/script/bilibili/egern/main.ts
+@@ -0,0 +1,60 @@
++import { app as json } from '../json/app';
++import { app as protobuf } from '../protobuf/response/app';
++import { rewriteSkin } from '../skin/rewrite';
++import { EgernContext, NativeContext } from './context';
++import { injectBlackboardScript } from '../../webpage/bilibili/rewrite';
++import { ensureTextCodecs } from './encoding';
++
++const maxBody = 1048576;
++const webpageScript = '{{ @../../webpage/bilibili/template/script.ts }}';
++
++export default async function (ctx: NativeContext) {
++    if (!ctx.response) {
++        // Egern Map Local's documented inline body field is text.
++        const mock = ctx.env.grpcMock;
++        if (mock && /^(?:[a-f0-9]{2})+$/.test(mock)) {
++            return ctx.respond({
++                status: 200, headers: { 'content-type': 'application/grpc', 'grpc-status': '0' },
++                body: Uint8Array.from(mock.match(/../g)!, byte => parseInt(byte, 16)),
++            });
++        }
++        return;
++    }
++
++    try {
++        if (ctx.env.handler === 'protobuf') {
++            ensureTextCodecs();
++            const body = new Uint8Array(await ctx.response.arrayBuffer());
++            if (!body.length || body.length > maxBody) return;
++            let requestBody: Uint8Array | undefined;
++            if ((ctx.env.airborne === '1' || ctx.env.airborne === 'true') && ctx.request.url.endsWith('/ViewProgress') && ctx.request.body) {
++                try {
++                    requestBody = new Uint8Array(await ctx.request.arrayBuffer());
++                } catch {
++                    // The response still passes through the original filtering pipeline.
++                }
++            }
++            const runtime = new EgernContext(ctx, requestBody, body);
++            await protobuf.run(runtime);
++            return runtime.result;
++        }
++        const body = await ctx.response.text();
++        if (!body || body.length > maxBody) return;
++        if (ctx.env.handler === 'skin') {
++            const result = rewriteSkin(body, key => ctx.env[key] ?? ctx.storage.get(key), message => {
++                ctx.notify({ title: 'B站装扮DIY', body: message });
++            });
++            return result === undefined ? undefined : { body: result };
++        }
++        if (ctx.env.handler === 'webpage') {
++            if (!ctx.response.headers.get('content-type')?.includes('text/html')) return;
++            const result = injectBlackboardScript(body, webpageScript);
++            return result === undefined ? undefined : { body: result };
++        }
++        const runtime = new EgernContext(ctx, undefined, body);
++        await json.run(runtime);
++        return runtime.result;
++    } catch (error) {
++        console.log('[BilibiliUnion]', String(error));
++    }
++}
 diff --git a/src/script/bilibili/json/handler.ts b/src/script/bilibili/json/handler.ts
 index 7aae4d8..64bcc2e 100644
 --- a/src/script/bilibili/json/handler.ts
@@ -53,7 +354,7 @@ index 7aae4d8..64bcc2e 100644
                  item.free_flow_toast = undefined;
                  item.image_infos = undefined;
 diff --git a/src/script/bilibili/json/middleware.ts b/src/script/bilibili/json/middleware.ts
-index ce7b006..1a930a7 100644
+index ce7b006..4ee99eb 100644
 --- a/src/script/bilibili/json/middleware.ts
 +++ b/src/script/bilibili/json/middleware.ts
 @@ -4,6 +4,8 @@ import { I18n, loadI18n } from '../locale';
@@ -65,6 +366,15 @@ index ce7b006..1a930a7 100644
  }
  
  export interface State<T> {
+@@ -22,6 +24,7 @@ export const setupI18n: Middleware = async (ctx, next) => {
+ };
+ 
+ export const assertBiliStatusCode: Middleware = (ctx, next) => {
+-    if (ctx.response.headers['bili-status-code'] !== '0') exit();
++    if (ctx.response.headers['bili-status-code'] !== '0' ||
++        typeof ctx.response.body !== 'string' || ctx.response.body.length > 1048576) exit();
+     return next();
+ };
 diff --git a/src/script/bilibili/json/router.ts b/src/script/bilibili/json/router.ts
 index 9039401..7285741 100644
 --- a/src/script/bilibili/json/router.ts
@@ -124,24 +434,30 @@ index 0000000..2366399
 +}
 diff --git a/src/script/bilibili/protobuf/airborne.ts b/src/script/bilibili/protobuf/airborne.ts
 new file mode 100644
-index 0000000..ad747a8
+index 0000000..55a1213
 --- /dev/null
 +++ b/src/script/bilibili/protobuf/airborne.ts
-@@ -0,0 +1,101 @@
+@@ -0,0 +1,130 @@
 +import { VideoPoint, ViewProgressReq } from '@proto/bilibili/app/viewunite/v1/view';
 +import { Context } from '@core/context';
 +import { exit } from '@core/process';
-+import { toBvid, ungzip } from '@/utils';
-+import { Argument, Middleware } from './middleware';
++import { toBvid } from '@/utils';
++import { airborneEnabled, Argument, Middleware, State } from './middleware';
 +import { createMergedPoints, parseSegments } from './utils';
 +
-+type ScriptContext = Context<object, Argument>;
-+type SegmentData = ReturnType<typeof parseSegments>;
++type ScriptContext = Context<State, Argument>;
++export type SegmentData = ReturnType<typeof parseSegments>;
++type VideoID = { bvid: string; cid: string };
 +type TimedValue<T> = { key: string; expires: number; value: T };
 +
 +const pendingKey = 'BilibiliUnion.airborne.pending';
 +const cacheKey = 'BilibiliUnion.airborne.segments';
 +const maxEntries = 32;
++const stashHeader = 'x-bilibili-union-request';
++
++export function isStash(): boolean {
++    return typeof $environment !== 'undefined' && 'stash-build' in $environment;
++}
 +
 +function readEntries<T>(ctx: ScriptContext, storeKey: string): TimedValue<T>[] {
 +    const entries = JSON.parse(ctx.getVal(storeKey) ?? '[]') as TimedValue<T>[];
@@ -155,35 +471,57 @@ index 0000000..ad747a8
 +}
 +
 +function requestID(ctx: ScriptContext): string | undefined {
++    if (isStash()) {
++        const headers = ctx.request.headers ?? {};
++        const field = Object.keys(headers).find(key => key.toLowerCase() === stashHeader);
++        return field ? headers[field] : undefined;
++    }
 +    return (ctx.request as { id?: string }).id;
 +}
 +
-+export const rememberProgressRequest: Middleware = ctx => {
-+    if (ctx.argument.airborne !== '1') exit();
++async function videoID(ctx: ScriptContext): Promise<VideoID | undefined> {
++    const body = ctx.request.bodyBytes;
++    if (!body || body.length <= 5 || body.length > 65536 || body[0] > 1) return;
++    const frame = new DataView(body.buffer, body.byteOffset, body.byteLength);
++    if (frame.getUint32(1) !== body.length - 5 ||
++        (body[0] && (body.length < 23 || frame.getUint32(body.length - 4, true) > 65536))) return;
++    const payload = body[0] ? await ctx.ungzip(body.subarray(5)) : body.subarray(5);
++    if (!payload || payload.length > 65536) return;
++    const { aid, cid } = ViewProgressReq.fromBinary(payload);
++    if (/^[1-9]\d{0,15}$/.test(aid) && BigInt(aid) < (1n << 51n) && /^[1-9]\d{0,18}$/.test(cid)) {
++        return { bvid: toBvid(aid), cid };
++    }
++}
++
++export const rememberProgressRequest: Middleware = async ctx => {
++    if (!airborneEnabled(ctx.argument.airborne)) exit();
 +    try {
-+        const id = requestID(ctx);
-+        const body = ctx.request.bodyBytes;
-+        if (id && body?.length > 5 && body[0] <= 1 &&
-+            new DataView(body.buffer, body.byteOffset, body.byteLength).getUint32(1) === body.length - 5) {
-+            const payload = body.subarray(5);
-+            const { aid, cid } = ViewProgressReq.fromBinary(body[0] ? ungzip(payload) : payload);
-+            if (/^[1-9]\d{0,15}$/.test(aid) && BigInt(aid) < (1n << 51n) && /^[1-9]\d{0,18}$/.test(cid)) {
-+                remember(ctx, pendingKey, id, { bvid: toBvid(aid), cid }, 60_000);
-+            }
++        const video = await videoID(ctx);
++        if (video && isStash()) {
++            const id = 'stash-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
++            remember(ctx, pendingKey, id, video, 60_000);
++            const headers = Object.fromEntries(Object.entries(ctx.request.headers)
++                .filter(([name]) => name.toLowerCase() !== stashHeader));
++            ctx.request.headers = { ...headers, [stashHeader]: id };
++            return;
 +        }
++        const id = requestID(ctx);
++        if (video && id) remember(ctx, pendingKey, id, video, 60_000);
 +    } catch {
 +        // The original request must proceed even if its body or storage is unavailable.
 +    }
 +    exit();
 +};
 +
-+async function loadAirborneSegments(ctx: ScriptContext): Promise<SegmentData | null> {
-+    const id = requestID(ctx);
-+    if (ctx.argument.airborne !== '1' || !id || ctx.response.status !== 200) return null;
++export async function loadAirborneSegments(ctx: ScriptContext): Promise<SegmentData | null> {
++    if (!airborneEnabled(ctx.argument.airborne)) return null;
 +    try {
-+        const pending = readEntries<{ bvid: string; cid: string }>(ctx, pendingKey).find(entry => entry.key === id);
-+        if (!pending) return null;
-+        const { bvid, cid } = pending.value;
++        const id = requestID(ctx);
++        const video = await videoID(ctx) ?? (id
++            ? readEntries<VideoID>(ctx, pendingKey).find(entry => entry.key === id)?.value
++            : undefined);
++        if (!video) return null;
++        const { bvid, cid } = video;
 +        const key = bvid + ':' + cid;
 +        const cached = readEntries<SegmentData | null>(ctx, cacheKey).find(entry => entry.key === key);
 +        if (cached) return cached.value;
@@ -194,7 +532,7 @@ index 0000000..ad747a8
 +        url.searchParams.set('category', 'sponsor');
 +        const request = {
 +            method: 'get', url: url.toString(), headers: {}, timeout: 1,
-+            'auto-cookie': false, 'auto-redirect': false,
++            'auto-cookie': false, 'auto-redirect': false, insecure: false,
 +        };
 +        const { status, body } = await ctx.fetch(request);
 +        if (status !== 200 && status !== 404) return null;
@@ -221,7 +559,8 @@ index 0000000..ad747a8
 +}
 +
 +export async function getAirbornePoints(ctx: ScriptContext, points: VideoPoint[]): Promise<VideoPoint[] | undefined> {
-+    const data = await loadAirborneSegments(ctx);
++    if (ctx.response.status !== 200) return;
++    const data = await (ctx.state.airborneSegments ?? loadAirborneSegments(ctx));
 +    if (!data) return;
 +    // Sparkle's chapter merger discards discontinuous chapters, so keep the original layout in that case.
 +    const last = points.at(-1);
@@ -230,7 +569,7 @@ index 0000000..ad747a8
 +    return createMergedPoints(points, data.segments, data.videoDuration);
 +}
 diff --git a/src/script/bilibili/protobuf/handler.ts b/src/script/bilibili/protobuf/handler.ts
-index 8137b3b..58cb4ff 100644
+index 8137b3b..837bbc9 100644
 --- a/src/script/bilibili/protobuf/handler.ts
 +++ b/src/script/bilibili/protobuf/handler.ts
 @@ -3,7 +3,6 @@ import { PlayViewUniteReply } from '@proto/bilibili/app/playerunite/v1/player';
@@ -241,7 +580,7 @@ index 8137b3b..58cb4ff 100644
      ViewReply as IpadViewReply,
      ViewProgressReply as IpadViewProgressReply,
      RelatesFeedReply as IpadRelatesFeedReply,
-@@ -13,33 +12,30 @@ import {
+@@ -13,45 +12,41 @@ import {
      RelateCardType,
      RelatesFeedReply,
      ViewReply,
@@ -269,9 +608,8 @@ index 8137b3b..58cb4ff 100644
 -import { getDevice, toBvid, ungzip } from '@/utils';
 -import { Middleware, State } from './middleware';
 -import { createMergedPoints, parseSegments } from './utils';
-+import { getDevice } from '@/utils';
-+import { Middleware } from './middleware';
-+import { getAirbornePoints } from './airborne';
++import { airborneEnabled, Middleware } from './middleware';
++import { getAirbornePoints, loadAirborneSegments, rememberProgressRequest } from './airborne';
 +import { parseKeywordConfig } from '../keyword';
 +import {
 +    filterDynamic, filterIpadRelatesFeed, filterIpadView, filterPopular,
@@ -285,7 +623,22 @@ index 8137b3b..58cb4ff 100644
      message.topicList = undefined;
      if (message.dynamicList) {
          const excludeTypes = [DynamicType.AD, DynamicType.LIVE_RCMD];
-@@ -99,7 +95,7 @@ export const handlePlayViewReply: Middleware = (ctx, next) => {
+         message.dynamicList.list = message.dynamicList.list.filter(item => !excludeTypes.includes(item.cardType));
+     }
+-    handleUpList(message, displayUpList);
++    handleUpList(message, displayUpList, ctx.getDevice());
+     ctx.response.bodyBytes = DynAllReply.toBinary(message);
+     return next();
+ };
+ 
+-function handleUpList(message: DynAllReply, displayUpList: string): void {
+-    if (displayUpList === 'show' || getDevice().startsWith('iPad')) {
++function handleUpList(message: DynAllReply, displayUpList: string, device: string): void {
++    if (displayUpList === 'show' || device.startsWith('iPad')) {
+         return;
+     }
+     if (displayUpList === 'hide' || !message.upList?.showLiveNum) {
+@@ -99,7 +94,7 @@ export const handlePlayViewReply: Middleware = (ctx, next) => {
  };
  
  export const handlePopularReply: Middleware = (ctx, next) => {
@@ -294,7 +647,7 @@ index 8137b3b..58cb4ff 100644
      const excludeTypes = ['rcmdOneItem', 'smallCoverV5Ad', 'topicList'];
      message.items = message.items.filter(item => {
          if (item.item.oneofKind === 'smallCoverV5') {
-@@ -113,7 +109,7 @@ export const handlePopularReply: Middleware = (ctx, next) => {
+@@ -113,7 +108,7 @@ export const handlePopularReply: Middleware = (ctx, next) => {
  };
  
  export const handleIpadViewReply: Middleware = (ctx, next) => {
@@ -303,7 +656,7 @@ index 8137b3b..58cb4ff 100644
      message.label = undefined;
      message.cmIpad = undefined;
      message.cmConfig = undefined;
-@@ -125,16 +121,13 @@ export const handleIpadViewReply: Middleware = (ctx, next) => {
+@@ -125,16 +120,13 @@ export const handleIpadViewReply: Middleware = (ctx, next) => {
      return next();
  };
  
@@ -318,14 +671,14 @@ index 8137b3b..58cb4ff 100644
 -        }
 -        if (ctx.state.segments && ctx.state.videoDuration) {
 -            message.points = createMergedPoints(message.points, ctx.state.segments, ctx.state.videoDuration);
-+    if (ctx.argument.airborne === '1') {
++    if (airborneEnabled(ctx.argument.airborne)) {
 +        const points = await getAirbornePoints(ctx, message.points);
 +        if (points) {
 +            message.points = points;
              message.pointPermanent = true;
          }
      }
-@@ -143,94 +136,37 @@ export const handleIpadViewProgressReply: Middleware = (ctx, next) => {
+@@ -143,94 +135,37 @@ export const handleIpadViewProgressReply: Middleware = (ctx, next) => {
  };
  
  export const handleIpadRelatesFeedReply: Middleware = (ctx, next) => {
@@ -372,7 +725,7 @@ index 8137b3b..58cb4ff 100644
 -                ctx.state.videoDuration
 -            );
 -            message.videoGuide.videoPoint.pointPermanent = true;
-+    if (ctx.argument.airborne === '1') {
++    if (airborneEnabled(ctx.argument.airborne)) {
 +        const points = await getAirbornePoints(ctx, message.videoGuide?.videoPoint?.points ?? []);
 +        if (points) {
 +            const guide = message.videoGuide ??= {};
@@ -431,7 +784,7 @@ index 8137b3b..58cb4ff 100644
      message.cm = undefined;
      if (message.reqUser) message.reqUser.elecPlusBtn = undefined;
      message.tab?.tabModule.forEach(tabModule => {
-@@ -242,7 +178,7 @@ export const handleViewReply: Middleware = (ctx, next) => {
+@@ -242,7 +177,7 @@ export const handleViewReply: Middleware = (ctx, next) => {
  };
  
  export const handleAIRelateAsyncReply: Middleware = (ctx, next) => {
@@ -440,7 +793,7 @@ index 8137b3b..58cb4ff 100644
      message.cm = undefined;
      if (message.module) {
          message.module.modules = handleViewModules(message.module.modules);
-@@ -331,37 +267,24 @@ export const handleIpadPlayViewReply: Middleware = (ctx, next) => {
+@@ -331,37 +266,37 @@ export const handleIpadPlayViewReply: Middleware = (ctx, next) => {
  };
  
  export const handleSearchAllResponse: Middleware = (ctx, next) => {
@@ -452,10 +805,13 @@ index 8137b3b..58cb4ff 100644
      return next();
  };
  
--export const fetchUpstream: Middleware = async (ctx, next) => {
--    await fetchBilibili(ctx);
 +export const handleSearchSuggestResponse: Middleware = (ctx, next) => {
 +    ctx.response.bodyBytes = filterSuggest(ctx.response.bodyBytes, parseKeywordConfig(ctx.argument));
++    return next();
++};
++
+ export const fetchUpstream: Middleware = async (ctx, next) => {
+     await fetchBilibili(ctx);
      return next();
  };
  
@@ -475,17 +831,39 @@ index 8137b3b..58cb4ff 100644
 -    if (ctx.state.segments) {
 -        return next();
 -    }
-+export const fetchUpstream: Middleware = async (ctx, next) => {
-+    await fetchBilibili(ctx);
++export const loadProgressUpstream: Middleware = async (ctx, next) => {
++    if (typeof $loon === 'undefined') return rememberProgressRequest(ctx, next);
++    if (!airborneEnabled(ctx.argument.airborne) || !ctx.request.bodyBytes?.length ||
++        ctx.request.bodyBytes.length > 65536) exit();
++    // Loon can forward gRPC trailers but does not expose a shared request ID.
++    ctx.state.airborneSegments = loadAirborneSegments(ctx);
++    const [upstream] = await Promise.allSettled([fetchBilibili(ctx, 1, 1), ctx.state.airborneSegments]);
++    if (upstream.status === 'rejected') exit();
++    const status = ctx.response.h2_trailers?.['grpc-status'] ?? ctx.response.headers?.['grpc-status'];
++    if (String(status) !== '0') exit();
 +    return next();
  };
  
 -async function fetchBilibili(ctx: Context<State>, maxAttempts = 2) {
-+async function fetchBilibili(ctx: Context, maxAttempts = 2) {
++async function fetchBilibili(ctx: Context, maxAttempts = 2, timeout = 3) {
      const { method, url: sourceUrl, headers, bodyBytes } = ctx.request;
      const url = new URL(sourceUrl);
      const hosts = ['grpc.biliapi.net', 'app.bilibili.com'];
-@@ -404,63 +327,3 @@ async function fetchBilibili(ctx: Context<State>, maxAttempts = 2) {
+@@ -371,11 +306,12 @@ async function fetchBilibili(ctx: Context<State>, maxAttempts = 2) {
+ 
+     for (let i = startIndex; i < endIndex; i++) {
+         url.hostname = hosts[i];
+-        const request = { method, url: url.toString(), headers, body: bodyBytes, timeout: 3 };
++        const request = { method, url: url.toString(), headers, body: bodyBytes, timeout };
+         try {
+             const response = await ctx.fetch(request);
+ 
+             if (response.status === 200 && response.bodyBytes) {
++                ctx.response.status = response.status;
+                 ctx.response.headers = response.headers;
+                 ctx.response.bodyBytes = response.bodyBytes;
+                 ctx.response.h2_trailers = response.h2_trailers;
+@@ -404,63 +340,3 @@ async function fetchBilibili(ctx: Context<State>, maxAttempts = 2) {
  
      exit(1);
  }
@@ -551,7 +929,7 @@ index 8137b3b..58cb4ff 100644
 -}
 diff --git a/src/script/bilibili/protobuf/keyword-filter.ts b/src/script/bilibili/protobuf/keyword-filter.ts
 new file mode 100644
-index 0000000..683aebb
+index 0000000..05d4936
 --- /dev/null
 +++ b/src/script/bilibili/protobuf/keyword-filter.ts
 @@ -0,0 +1,280 @@
@@ -564,8 +942,8 @@ index 0000000..683aebb
 +    raw: Uint8Array;
 +}
 +
-+const decoder = new TextDecoder('utf-8', { fatal: true });
-+const looseDecoder = new TextDecoder('utf-8');
++let decoder: TextDecoder | undefined;
++let looseDecoder: TextDecoder | undefined;
 +
 +function varint(bytes: Uint8Array, start: number): [number, number] | null {
 +    let value = 0;
@@ -618,7 +996,7 @@ index 0000000..683aebb
 +function text(bytes: Uint8Array): string {
 +    if (!bytes.length || bytes.length > 2048) return '';
 +    try {
-+        const value = decoder.decode(bytes).replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim();
++        const value = (decoder ??= new TextDecoder('utf-8', { fatal: true })).decode(bytes).replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim();
 +        return /[\x00-\x1f\ufffd]/.test(value) ? '' : value;
 +    } catch {
 +        return '';
@@ -736,7 +1114,7 @@ index 0000000..683aebb
 +        if (field.no !== 1 || field.wire !== 2) return field.raw;
 +        const next = filterRepeated(field.value, 1, item =>
 +            textEntries(item).some(entry => containsKeyword(entry.value, config.dynamicKeywords)) ||
-+            (item.length > 2048 && containsKeyword(looseDecoder.decode(item), config.dynamicKeywords)));
++            (item.length > 2048 && containsKeyword((looseDecoder ??= new TextDecoder('utf-8')).decode(item), config.dynamicKeywords)));
 +        if (next === field.value) return field.raw;
 +        changed = true;
 +        return replaceField(field, next);
@@ -836,12 +1214,12 @@ index 0000000..683aebb
 +        .some(entry => containsKeyword(entry.value, config.searchResultKeywords)));
 +}
 diff --git a/src/script/bilibili/protobuf/middleware.ts b/src/script/bilibili/protobuf/middleware.ts
-index 868b6bd..2bde1d7 100644
+index 868b6bd..ed53fcf 100644
 --- a/src/script/bilibili/protobuf/middleware.ts
 +++ b/src/script/bilibili/protobuf/middleware.ts
-@@ -1,54 +1,18 @@
+@@ -1,57 +1,32 @@
  import { setupArgumentFactory, Middleware as CoreMiddleware } from '@core/middleware';
- 
+-
 -export enum BiliVariant {
 -    UNIVERSAL = 'universal',
 -    BLUE = 'blue',
@@ -857,17 +1235,26 @@ index 868b6bd..2bde1d7 100644
 -    segments?: [number, number][];
 -    videoDuration: number;
 -}
--
++import type { SegmentData } from './airborne';
+ 
  export interface Argument {
      displayUpList: 'auto' | 'show' | 'hide';
      purifyComment: boolean | number;
 -    sponsorBlock: boolean | string;
-+    airborne?: string;
++    preserveGrpcStatus?: boolean;
++    airborne?: string | number | boolean;
++}
++
++export interface State {
++    airborneSegments?: Promise<SegmentData | null>;
  }
  
--export type Middleware = CoreMiddleware<State, Argument>;
-+export type Middleware = CoreMiddleware<object, Argument>;
+ export type Middleware = CoreMiddleware<State, Argument>;
  
++export function airborneEnabled(value: Argument['airborne']): boolean {
++    return value === '1' || value === 1 || value === 'true' || value === true;
++}
++
  export const setupArgument: Middleware = setupArgumentFactory<Argument>({
      displayUpList: 'show',
      purifyComment: true,
@@ -895,16 +1282,40 @@ index 868b6bd..2bde1d7 100644
 -
  export const fixResponseHeaders: Middleware = (ctx, next) => {
      return next().then(() => {
-         if (ctx.response.h2_trailers !== undefined) {
+-        if (ctx.response.h2_trailers !== undefined) {
++        if (ctx.argument.preserveGrpcStatus || ctx.response.h2_trailers !== undefined ||
++            (ctx.response as { trailers?: object }).trailers !== undefined) {
+             return;
+         }
+ 
+diff --git a/src/script/bilibili/protobuf/request/app.ts b/src/script/bilibili/protobuf/request/app.ts
+index c20a72c..c37bfbf 100644
+--- a/src/script/bilibili/protobuf/request/app.ts
++++ b/src/script/bilibili/protobuf/request/app.ts
+@@ -1,10 +1,13 @@
+ import { Application } from '@core/application';
+-import { doneFakeResponse } from '@core/middleware';
++import { doneFakeResponse, doneRequest } from '@core/middleware';
++import { isStash } from '../airborne';
+ import { fixResponseHeaders, setupArgument } from '../middleware';
+ import { router } from './router';
+ 
+ const app = new Application();
+ 
+-app.use(doneFakeResponse).use(fixResponseHeaders).use(setupArgument).use(router.routes()).use(router.notFound());
++if (isStash()) app.use(doneRequest);
++else app.use(doneFakeResponse).use(fixResponseHeaders);
++app.use(setupArgument).use(router.routes()).use(router.notFound());
+ 
+ export { app };
 diff --git a/src/script/bilibili/protobuf/request/router.ts b/src/script/bilibili/protobuf/request/router.ts
-index 3ca5918..30deaed 100644
+index 3ca5918..840e954 100644
 --- a/src/script/bilibili/protobuf/request/router.ts
 +++ b/src/script/bilibili/protobuf/request/router.ts
-@@ -1,15 +1,10 @@
+@@ -1,15 +1,12 @@
  import { matchUrlSuffix, Router } from '@core/router';
  import { transformGrpcResponse } from '@core/middleware';
 -import { parseUserAgent } from '../middleware';
-+import { rememberProgressRequest } from '../airborne';
  import {
      fetchUpstream,
 -    handleDmSegMobileReq,
@@ -913,11 +1324,13 @@ index 3ca5918..30deaed 100644
      handleViewReply,
 -    handleViewProgressReq,
 -    handleViewProgressReply,
--    handleIpadViewProgressReply,
++    loadProgressUpstream,
+     handleIpadViewProgressReply,
++    handleViewProgressReply,
  } from '../handler';
  // import {
  //     handleDefaultWordsReq,
-@@ -22,21 +17,7 @@ const router = new Router({
+@@ -22,21 +19,8 @@ const router = new Router({
      matchPath: matchUrlSuffix,
  });
  
@@ -936,7 +1349,8 @@ index 3ca5918..30deaed 100644
 -    handleViewProgressReply
 -);
 -router.post('v1.DM/DmSegMobile', parseUserAgent, handleDmSegMobileReq, transformGrpcResponse, handleDmSegMobileReply);
-+router.post(['view.v1.View/ViewProgress', 'viewunite.v1.View/ViewProgress'], rememberProgressRequest);
++router.post('view.v1.View/ViewProgress', loadProgressUpstream, transformGrpcResponse, handleIpadViewProgressReply);
++router.post('viewunite.v1.View/ViewProgress', loadProgressUpstream, transformGrpcResponse, handleViewProgressReply);
  router.post('viewunite.v1.View/View', fetchUpstream, transformGrpcResponse, handleViewReply);
  router.post('v1.Reply/MainList', fetchUpstream, transformGrpcResponse, handleMainListReply);
  
@@ -1002,6 +1416,105 @@ index 6ff4476..80e8094 100644
  
  // router.post('v1.Search/DefaultWords', handleDefaultWordsReply);
  // router.post('v1.Teenagers/ModeStatus', handleModeStatusReply);
+diff --git a/src/script/bilibili/skin/main.ts b/src/script/bilibili/skin/main.ts
+new file mode 100644
+index 0000000..375b8be
+--- /dev/null
++++ b/src/script/bilibili/skin/main.ts
+@@ -0,0 +1,13 @@
++import { rewriteSkin } from './rewrite';
++
++try {
++    const body = typeof $response.body === 'string' && $response.body.length <= 1048576
++        ? rewriteSkin($response.body, key => $persistentStore.read(key), message => {
++            if (typeof $notification !== 'undefined') $notification.post('B站装扮DIY', '', message);
++        })
++        : undefined;
++    $done(body === undefined ? {} : { body });
++} catch (error) {
++    console.log(`[B站装扮DIY] ${error}`);
++    $done({});
++}
+diff --git a/src/script/bilibili/skin/rewrite.ts b/src/script/bilibili/skin/rewrite.ts
+new file mode 100644
+index 0000000..cbba544
+--- /dev/null
++++ b/src/script/bilibili/skin/rewrite.ts
+@@ -0,0 +1,40 @@
++type Notify = (message: string) => void;
++
++function selectedIndex(raw: string | null, type: number, notify: Notify) {
++  const value = String(raw || "").trim();
++  if (!value) return 1;
++  if (/^\d+$/.test(value)) return Number(value);
++
++  const segments = value.split(/[;；]/);
++  const selected = segments[type + 1];
++  if (segments.length >= 3 && selected) {
++    const match = selected.match(/^(\d+)(?::\d+)?$/);
++    if (match) return Number(match[1]);
++  }
++  notify("参数格式非法，请检查 BoxJs 设置");
++  return 1;
++}
++
++function setEquip(data: Record<string, unknown>, stored: string | null, number: string | null, type: number, key: string, notify: Notify) {
++  if (!stored) return;
++  const equips = JSON.parse(stored);
++  if (!Array.isArray(equips) || !equips.length) return;
++  const index = selectedIndex(number, type, notify);
++  if (index === 0) return;
++  if (index > equips.length) {
++    notify("参数设置过大，请检查 BoxJs 设置");
++  }
++  data[key] = equips.length === 1 || index > equips.length ? equips[0] : equips[index - 1];
++}
++
++
++export function rewriteSkin(body: string | undefined, read: (key: string) => string | null, notify: Notify): string | undefined {
++  if (!body) return;
++  const result = JSON.parse(body);
++  if (!result?.data || typeof result.data !== 'object') return;
++  delete result.data.common_equip;
++  const type = result.data.skin_colors ? 0 : 1;
++  setEquip(result.data, read('bili_user_equip'), read('bili_skin_num'), type, 'user_equip', notify);
++  setEquip(result.data, read('bili_load_equip'), read('bili_load_num'), type, 'load_equip', notify);
++  return JSON.stringify(result);
++}
+diff --git a/src/script/webpage/bilibili/main.ts b/src/script/webpage/bilibili/main.ts
+index ddbce43..724c405 100644
+--- a/src/script/webpage/bilibili/main.ts
++++ b/src/script/webpage/bilibili/main.ts
+@@ -1,12 +1,8 @@
+-import { Application } from '@core/application';
+-import { doneResponse, transformHtmlResponse } from '@core/middleware';
+-import { applyHtmlModifications, assertHtmlResponse } from '../middleware';
+-import { prepareHtmlState } from './middleware';
++import { injectBlackboardScript } from './rewrite';
+ 
+-new Application()
+-    .use(doneResponse)
+-    .use(assertHtmlResponse)
+-    .use(transformHtmlResponse)
+-    .use(prepareHtmlState)
+-    .use(applyHtmlModifications)
+-    .run();
++const source = '{{ @template/script.ts }}';
++const type = $response.headers['content-type'] || $response.headers['Content-Type'] || '';
++const body = typeof $response.body === 'string' && $response.body.length <= 1048576 && type.includes('text/html')
++    ? injectBlackboardScript($response.body, source)
++    : undefined;
++$done(body === undefined ? {} : { body });
+diff --git a/src/script/webpage/bilibili/rewrite.ts b/src/script/webpage/bilibili/rewrite.ts
+new file mode 100644
+index 0000000..f156436
+--- /dev/null
++++ b/src/script/webpage/bilibili/rewrite.ts
+@@ -0,0 +1,4 @@
++export function injectBlackboardScript(body: string, source: string): string | undefined {
++    const headEnd = /<\/head\s*>/i;
++    if (headEnd.test(body)) return body.replace(headEnd, closing => '<script>' + source + '</script>' + closing);
++}
 diff --git a/src/utils/index.ts b/src/utils/index.ts
 index 14b12ce..9c8ead3 100644
 --- a/src/utils/index.ts

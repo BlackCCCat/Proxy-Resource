@@ -119,3 +119,18 @@ test('动态内容词继续过滤短字段标题，视频标题词不扩展到�
     assert.deepEqual(titles(await run(body, { dynamicKeywords: '仅标题命中词' })), ['普通动态']);
     assert.deepEqual(titles(await run(body, { titleKeywords: '仅标题命中词' })), ['仅标题命中词', '普通动态']);
 });
+
+test('Egern 从原生环境变量读取动态词并过滤长字段标题', async () => {
+    const source = fs.readFileSync(path.join(__dirname, '../scripts/bilibili.egern.js'));
+    const { default: run } = await import('data:text/javascript;base64,' + source.toString('base64'));
+    const body = grpc([item(7, '仅标题命中词', 2100), item(8, '普通动态')]);
+    const result = await run({
+        env: { handler: 'protobuf', dynamicKeywords: '仅标题命中词' },
+        request: { url, method: 'POST', headers: new Headers(), body: null },
+        response: {
+            status: 200, headers: new Headers(),
+            arrayBuffer: async () => body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength),
+        },
+    });
+    assert.deepEqual(titles(result.body), ['普通动态']);
+});
