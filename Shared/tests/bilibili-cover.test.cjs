@@ -32,7 +32,7 @@ function pngColor(body) {
     return scanline[1] > scanline[3] ? 'red' : 'blue';
 }
 
-function classicHarness(platform, metadata = storyboard()) {
+function classicHarness(platform, metadata = storyboard(), shouldFail = () => false) {
     const store = new Map();
     const calls = [];
     function run(url) {
@@ -45,7 +45,10 @@ function classicHarness(platform, metadata = storyboard()) {
                 $request: { url, method: 'GET' },
                 $httpClient: { get(options, callback) {
                     calls.push(options);
-                    setTimeout(() => callback(null, { status: 200 }, options['binary-mode'] ? sprite : metadata), 10);
+                    setTimeout(() => {
+                        if (shouldFail(options)) callback('HTTP request timeout');
+                        else callback(null, { status: 200 }, options['binary-mode'] ? sprite : metadata);
+                    }, 10);
                 } },
                 $persistentStore: {
                     read: key => store.get(key),
@@ -93,6 +96,30 @@ test('获取失败保留占位图，失败缓存 1 分钟且不访问非白名�
     const [failure] = JSON.parse(store.get(cacheKey));
     assert.equal(failure.png, null);
     assert.ok(Math.abs(failure.expires - (Date.now() + 60000)) < 1000);
+});
+
+test('拼图下载超时后重试一次，恢复后直接命中同批章节的封面缓存', async () => {
+    let downloads = 0;
+    const { run, calls } = classicHarness('surge', storyboard(), options => options['binary-mode'] && ++downloads === 1);
+    const response = await run(cover(10));
+    assert.equal(response.status, 200);
+    assert.equal(pngColor(response.body), 'blue');
+    assert.equal(pngColor((await run(cover(0) + '@320w_180h_1c.webp?source=chapter')).body), 'red');
+    assert.equal(downloads, 2);
+    assert.equal(calls.length, 3, '一份索引，两次拼图下载');
+    assert.ok(calls[2].timeout <= 1.5);
+});
+
+test('两次超时只缓存当前章节失败，其他章节可以取图并补齐同批封面', async () => {
+    let downloads = 0;
+    const { run, store } = classicHarness('surge', storyboard(), options => options['binary-mode'] && ++downloads <= 2);
+    assert.equal((await run(cover(0))).status, 404);
+    const failures = JSON.parse(store.get(cacheKey));
+    assert.equal(failures.length, 1);
+    assert.match(failures[0].key, /:0$/);
+    assert.equal(pngColor((await run(cover(10))).body), 'blue');
+    assert.equal(pngColor((await run(cover(0))).body), 'red');
+    assert.equal(downloads, 3);
 });
 
 test('Egern 原生请求脚本裁图并返回二进制响应', async () => {

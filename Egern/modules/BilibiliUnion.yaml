@@ -133,7 +133,7 @@ body_rewrites:
 scriptings:
 - http_request:
     name: BilibiliUnion.chapterCover
-    match: ^https://app\.bilibili\.com/__bilibili_union/chapter/v1/[A-Za-z0-9/-]+\.png$
+    match: ^https://app\.bilibili\.com/__bilibili_union/chapter/v1/[A-Za-z0-9/-]+\.png(?:@[A-Za-z0-9_.!%~-]+)?(?:\?[^#]*)?$
     script_url: https://raw.githubusercontent.com/BlackCCCat/Proxy-Resource/main/Shared/scripts/bilibili.cover.egern.js
     body_required: false
     binary_body: true

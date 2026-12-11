@@ -131,7 +131,7 @@ http:
   - ^https://api\.bilibili\.com/pgc/page/channel\? response-jq .data.modules |= map(select(.type != "TIP") | if .type == "BANNER" then .module_data.items |= map(select(.url | startswith("https://www.bilibili.com/blackboard/era/") | not)) else . end)
   script:
   - name: BilibiliUnion.chapterCover
-    match: ^https://app\.bilibili\.com/__bilibili_union/chapter/v1/[A-Za-z0-9/-]+\.png$
+    match: ^https://app\.bilibili\.com/__bilibili_union/chapter/v1/[A-Za-z0-9/-]+\.png(?:@[A-Za-z0-9_.!%~-]+)?(?:\?[^#]*)?$
     type: request
     require-body: false
     binary-mode: true
