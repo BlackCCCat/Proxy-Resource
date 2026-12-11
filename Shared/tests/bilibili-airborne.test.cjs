@@ -14,7 +14,7 @@ const segmentHosts = ['bsb.prts.cc', 'bsb.yqu.moe', 'bsb.9612306.xyz'];
 const chronos = '12440a086f726967696e616c122468747470733a2f2f6578616d706c652e696e76616c69642f6f726967696e616c2e7a69701a126f726967696e616c2d7369676e6174757265';
 const generated = ['0802180f2206e6ada3e78987', '0802100f18212206e5b9bfe5918a', '0802102118a7052206e6ada3e78987'];
 const nativeCover = 'https://i0.hdslb.com/bfs/vchapter/564881041_0.jpg';
-const newCover = time => 'https://app.bilibili.com/__bilibili_union/chapter/v1/BV1bY4y1v7Mb/564881041/' + time + '/0-15-33.png';
+const newCover = time => 'https://app.bilibili.com/__bilibili_union/chapter/v1/BV1bY4y1v7Mb/564881041/' + time + '/0-15-33.png?w=160';
 
 function field(number, bytes) {
     const tag = number * 8 + 2;
@@ -147,7 +147,7 @@ test('同一分 P 同时使用整数和小数时长上报时仍写入章节', as
 test('复用原生章节封面，只有新增广告使用独立裁图地址', async t => {
     const { exercise, calls } = harness(t);
     const original = phoneReply([['080218a7052206e6ada3e78987', nativeCover]], false);
-    const cover = 'https://app.bilibili.com/__bilibili_union/chapter/v1/BV1bY4y1v7Mb/564881041/15/15.png';
+    const cover = 'https://app.bilibili.com/__bilibili_union/chapter/v1/BV1bY4y1v7Mb/564881041/15/15.png?w=160';
     const expected = phoneReply([
         [generated[0], nativeCover], [generated[1], cover], [generated[2], nativeCover],
     ], true);

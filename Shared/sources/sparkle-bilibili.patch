@@ -183,12 +183,13 @@ index 0000000..a6d9cdd
 +}
 diff --git a/src/script/bilibili/cover/crop.ts b/src/script/bilibili/cover/crop.ts
 new file mode 100644
-index 0000000..80ae387
+index 0000000..a334182
 --- /dev/null
 +++ b/src/script/bilibili/cover/crop.ts
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,61 @@
 +import decode from 'jpeg-js/lib/decoder.js';
 +import { zlibSync } from 'fflate';
++import { maxSpritePixels } from './storyboard';
 +
 +const crcTable = Uint32Array.from({ length: 256 }, (_, value) => {
 +    for (let i = 0; i < 8; i++) value = (value >>> 1) ^ (value & 1 ? 0xedb88320 : 0);
@@ -227,10 +228,10 @@ index 0000000..80ae387
 +}
 +
 +export function decodeSprite(bytes: Uint8Array, width: number, height: number) {
-+    if (bytes.length > 262144 || bytes[0] !== 0xff || bytes[1] !== 0xd8) throw new Error('Invalid preview JPEG');
++    if (bytes.length > 384 * 1024 || bytes[0] !== 0xff || bytes[1] !== 0xd8) throw new Error('Invalid preview JPEG');
 +    const image = decode(bytes, {
 +        useTArray: true, formatAsRGBA: false, tolerantDecoding: false,
-+        maxResolutionInMP: 1, maxMemoryUsageInMB: 12,
++        maxResolutionInMP: maxSpritePixels / 1_000_000, maxMemoryUsageInMB: 20,
 +    });
 +    if (image.width !== width || image.height !== height) throw new Error('Unexpected preview dimensions');
 +    return image;
@@ -284,10 +285,10 @@ index 0000000..818ed73
 +}
 diff --git a/src/script/bilibili/cover/link.ts b/src/script/bilibili/cover/link.ts
 new file mode 100644
-index 0000000..49bc541
+index 0000000..24ad2ac
 --- /dev/null
 +++ b/src/script/bilibili/cover/link.ts
-@@ -0,0 +1,28 @@
+@@ -0,0 +1,29 @@
 +import type { VideoPoint } from '@proto/bilibili/app/viewunite/v1/view';
 +
 +export interface VideoID {
@@ -297,6 +298,7 @@ index 0000000..49bc541
 +
 +const coverRoot = 'https://app.bilibili.com/__bilibili_union/chapter/v1';
 +const batchSize = 8;
++export const maxCoverSide = 160;
 +
 +export function addChapterCoverLinks(points: VideoPoint[], video: VideoID): VideoPoint[] {
 +    const uncovered = points.filter(point => !point.cover && /^\d{1,7}$/.test(point.from));
@@ -304,7 +306,7 @@ index 0000000..49bc541
 +        const group = uncovered.slice(i, i + batchSize);
 +        const times = group.map(point => point.from).join('-');
 +        for (const point of group) {
-+            point.cover = coverRoot + '/' + video.bvid + '/' + video.cid + '/' + point.from + '/' + times + '.png';
++            point.cover = coverRoot + '/' + video.bvid + '/' + video.cid + '/' + point.from + '/' + times + '.png?w=' + maxCoverSide;
 +        }
 +    }
 +    return points;
@@ -343,15 +345,15 @@ index 0000000..21d4a52
 +}).then(response => $done({ response }));
 diff --git a/src/script/bilibili/cover/service.ts b/src/script/bilibili/cover/service.ts
 new file mode 100644
-index 0000000..7784f15
+index 0000000..b967e85
 --- /dev/null
 +++ b/src/script/bilibili/cover/service.ts
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,126 @@
 +import { base64decode, base64encode } from '@protobuf-ts/runtime';
 +import { coverTTL, failedTTL, readCovers, saveCovers, CoverEntry, Store } from './cache';
 +import { cropTile, decodeSprite } from './crop';
 +import { nearestFrame, parseStoryboard, storyboardURL, Storyboard } from './storyboard';
-+import { parseChapterCoverURL } from './link';
++import { maxCoverSide, parseChapterCoverURL } from './link';
 +
 +export interface CoverIO extends Store {
 +    fetch(url: string, binary: boolean, timeout: number): Promise<string | Uint8Array>;
@@ -389,7 +391,7 @@ index 0000000..7784f15
 +    const picture = parseChapterCoverURL(url);
 +    if (!picture) return placeholder;
 +    const { bvid, cid } = picture.video;
-+    const videoKey = bvid + ':' + cid;
++    const videoKey = maxCoverSide + ':' + bvid + ':' + cid;
 +    const cacheKey = (second: number) => videoKey + ':' + second;
 +    const find = () => readCovers(io).find(entry => entry.key === cacheKey(picture.second));
 +
@@ -426,20 +428,31 @@ index 0000000..7784f15
 +            .filter(({ second, frame }) => !cachedKeys.has(cacheKey(second)) && Math.floor(frame / tiles) === sheet);
 +        const sprite = grid.images[sheet];
 +        if (!sprite) throw new Error('Missing preview sprite');
-+        const download = sprite + '@' + columns * width + 'w_' + rows * height + 'h_0c.jpg';
-+        let bytes: string | Uint8Array;
++        const loadSprite = async (tileWidth: number, tileHeight: number, limit: number) => {
++            const fullWidth = columns * tileWidth;
++            const fullHeight = rows * tileHeight;
++            const download = sprite + '@' + fullWidth + 'w_' + fullHeight + 'h_0c.jpg';
++            const bytes = await io.fetch(download, true, timeout(limit));
++            if (!(bytes instanceof Uint8Array)) throw new Error('Missing preview JPEG');
++            return decodeSprite(bytes, fullWidth, fullHeight);
++        };
++        let tileWidth = width;
++        let tileHeight = height;
++        let decoded: ReturnType<typeof decodeSprite>;
 +        try {
-+            bytes = await io.fetch(download, true, timeout());
++            decoded = await loadSprite(tileWidth, tileHeight, 1);
 +        } catch {
-+            bytes = await io.fetch(download, true, timeout(1.5));
++            const scale = Math.min(1, 96 / Math.max(width, height));
++            tileWidth = Math.max(1, Math.floor(width * scale));
++            tileHeight = Math.max(1, Math.floor(height * scale));
++            decoded = await loadSprite(tileWidth, tileHeight, 1.5);
 +        }
-+        if (!(bytes instanceof Uint8Array)) throw new Error('Missing preview JPEG');
-+        const decoded = decodeSprite(bytes, columns * width, rows * height);
++        const ttl = tileWidth < width || tileHeight < height ? 5 * 60_000 : coverTTL;
 +        const updates: CoverEntry[] = [];
 +        for (const { second, frame } of frames) {
-+            const body = cropTile(decoded, frame % tiles, columns, width, height);
-+            if (body.length > 20000) continue;
-+            updates.push({ key: cacheKey(second), expires: Date.now() + coverTTL, png: base64encode(body) });
++            const body = cropTile(decoded, frame % tiles, columns, tileWidth, tileHeight);
++            if (body.length > 80 * 1024) continue;
++            updates.push({ key: cacheKey(second), expires: Date.now() + ttl, png: base64encode(body) });
 +        }
 +        const result = updates.find(entry => entry.key === cacheKey(picture.second));
 +        if (!result) updates.push({ key: cacheKey(picture.second), expires: Date.now() + failedTTL, png: null });
@@ -464,11 +477,14 @@ index 0000000..7784f15
 +}
 diff --git a/src/script/bilibili/cover/storyboard.ts b/src/script/bilibili/cover/storyboard.ts
 new file mode 100644
-index 0000000..1d1e0af
+index 0000000..c8b2f55
 --- /dev/null
 +++ b/src/script/bilibili/cover/storyboard.ts
-@@ -0,0 +1,51 @@
-+import { VideoID } from './link';
+@@ -0,0 +1,57 @@
++import { maxCoverSide, VideoID } from './link';
++
++const maxSpriteSide = 1600;
++export const maxSpritePixels = 1_500_000;
 +
 +export interface Storyboard {
 +    columns: number;
@@ -503,9 +519,12 @@ index 0000000..1d1e0af
 +    if (timestamps.some((time, i) => !Number.isFinite(time) || time < (timestamps[i - 1] ?? 0))) {
 +        throw new Error('Invalid preview times');
 +    }
-+    const width = Math.min(96, frameWidth, Math.floor(960 / columns), Math.floor(960 * frameWidth / (rows * frameHeight)));
-+    const height = Math.max(1, Math.floor(width * frameHeight / frameWidth));
-+    if (width < 16 || height < 12 || columns * width * rows * height > 1000000) throw new Error('Invalid preview grid');
++    const scale = Math.min(1, maxCoverSide / Math.max(frameWidth, frameHeight),
++        maxSpriteSide / Math.max(columns * frameWidth, rows * frameHeight),
++        Math.sqrt(maxSpritePixels / (columns * rows * frameWidth * frameHeight)));
++    const width = Math.floor(frameWidth * scale);
++    const height = Math.floor(width * frameHeight / frameWidth);
++    if (width < 16 || height < 12 || columns * width * rows * height > maxSpritePixels) throw new Error('Invalid preview grid');
 +    return { columns, rows, width, height, timestamps, images: image.map(spriteURL) };
 +}
 +
